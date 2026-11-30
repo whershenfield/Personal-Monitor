@@ -2540,41 +2540,79 @@ RULES
 # AI: top market stories
 # ---------------------------------------------------------------------------
 
-def _parse_stories(parsed, market_news):
-    raw = _pick(_unwrap(parsed, ["stories"]),
-                "stories", "top_stories", "market_stories")
+# How much article text the writer sees per story. Long enough for the
+# substance of a news piece, short enough to stay inside Groq's
+# per-minute token allowance.
+ARTICLE_TEXT_LIMIT = 7000
+# Below this, the "article" is really a teaser (usually a paywall), and
+# the summary is kept short rather than padded.
+FULL_TEXT_MIN_CHARS = 1500
+
+
+def tavily_extract(urls):
+    """
+    Full article text for each URL, as {url: text}. URLs that couldn't be
+    read (paywalls, blocked sites) are simply missing from the result.
+    Costs 1 Tavily credit per 5 pages read.
+    """
+    api_key = getattr(config, "TAVILY_API_KEY", "")
+    urls = [u for u in dict.fromkeys(urls) if u]
+    if not api_key or not urls:
+        return {}
+    try:
+        response = requests.post(
+            "https://api.tavily.com/extract",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={"urls": urls[:20], "extract_depth": "basic",
+                  "format": "text"},
+            timeout=60,
+        )
+    except Exception as e:
+        print(f"Tavily extract exception: {e}")
+        return {}
+    if response.status_code != 200:
+        print(f"Tavily extract failed: {response.status_code} "
+              f"{response.text[:300]}")
+        return {}
+    body = response.json()
+    out = {}
+    for r in body.get("results", []) or []:
+        text = re.sub(r"\n{3,}", "\n\n", str(r.get("raw_content") or ""))
+        text = text.strip()
+        if r.get("url") and text:
+            out[r["url"]] = text
+    for f in body.get("failed_results", []) or []:
+        print(f"  Couldn't read {f.get('url')}: {f.get('error')}")
+    return out
+
+
+def _parse_picks(parsed, market_news):
+    """The model's chosen source numbers: up to 4 news, then 1 opinion."""
+    raw = _pick(_unwrap(parsed, ["picks"]), "picks", "stories", "selected")
     if isinstance(raw, dict):
         raw = list(raw.values())
     if not isinstance(raw, list):
         return []
-    stories = []
-    for s in raw[:8]:
-        if not isinstance(s, dict):
-            continue
-        summary = _text(_pick(s, "summary", "body", "text", "content",
-                              "analysis", "story"))
-        if not summary:
-            continue
-        idx = _as_int_list(_pick(s, "source_index", "source", "index",
-                                 "cite", "cites"))
+    picks = []
+    for p in raw[:8]:
+        idx = _as_int_list(_pick(p, "source_index", "source", "index")
+                           if isinstance(p, dict) else p)
         idx = idx[0] if idx else None
-        valid = isinstance(idx, int) and 1 <= idx <= len(market_news)
-        title = _text(_pick(s, "title", "headline", "name"))
-        if not title and valid:
-            title = market_news[idx - 1]["title"]
-        # The source list decides what's opinion, not the model's label.
-        kind = market_news[idx - 1].get("kind", "news") if valid else "news"
-        source = market_news[idx - 1] if valid else {}
-        if (is_earnings_story({"title": title})
-                or (source and is_earnings_story(source))):
-            print(f"Dropping earnings story from Top Stories: {title}")
+        if not (isinstance(idx, int) and 1 <= idx <= len(market_news)):
             continue
-        stories.append({"title": title, "summary": summary,
-                        "source_index": idx, "kind": kind})
-
-    # Exactly one opinion piece, listed last.
-    news = [s for s in stories if s["kind"] != "opinion"]
-    opinion = [s for s in stories if s["kind"] == "opinion"][:1]
+        if idx in picks:
+            continue
+        if is_earnings_story(market_news[idx - 1]):
+            print(f"Dropping earnings story from Top Stories: "
+                  f"{market_news[idx - 1]['title']}")
+            continue
+        picks.append(idx)
+    news = [i for i in picks if market_news[i - 1].get("kind") != "opinion"]
+    opinion = [i for i in picks
+               if market_news[i - 1].get("kind") == "opinion"][:1]
     return news[:4] + opinion
 
 
@@ -2588,9 +2626,8 @@ def _stories_complete(stories, market_news):
     return got_news >= want_news and (got_opinion or not have_opinion)
 
 
-def build_market_story_summaries(market_news):
-    if not market_news:
-        return []
+def _choose_stories(market_news):
+    """Step 1: pick the day's stories from headlines and short previews."""
 
     def block(kind):
         out = []
@@ -2599,15 +2636,15 @@ def build_market_story_summaries(market_news):
                 continue
             out.append(f"[{i}] {h['title']}")
             out.append(f"    Publisher: {h['publisher']} | "
-                       f"Published: {fmt_published(h.get('published'))} | "
-                       f"URL: {h.get('url', '')}")
+                       f"Published: {fmt_published(h.get('published'))}")
             if h.get("snippet"):
-                out.append(f"    Summary: {h['snippet'][:700]}")
+                out.append(f"    Preview: {h['snippet'][:500]}")
         return "\n".join(out) or "(none)"
 
     prompt = f"""
-You are writing the "Top Market Stories" section of a professional daily
-market review dated {_report_date()}, sent after the U.S. close.
+You are choosing the stories for the "Top Market Stories" section of a
+professional daily market review dated {_report_date()}, sent after the
+U.S. close. You are only choosing; the summaries are written later.
 
 THE READER: {READER_PROFILE}
 
@@ -2618,67 +2655,173 @@ OPINION AND COMMENTARY CANDIDATES:
 {block("opinion")}
 
 Return JSON exactly in this shape:
-{{"stories": [{{"title": "headline", "summary": "150-220 words",
-  "source_index": 1}}]}}
+{{"picks": [{{"source_index": 1}}]}}
 
 RULES
-- Return exactly 5 entries: 4 news stories followed by 1 opinion piece.
-- News stories: the 4 DISTINCT stories from NEWS HEADLINES that matter
-  most to THE READER, like tonight's front page of Bloomberg, the FT or
-  the Globe and Mail's Report on Business: central banks, economic data,
-  policy, trade, big moves in rates/currencies/commodities/credit, and
-  major company, industry, deal or regulatory news.
+- Pick 5: the 4 news items that matter most, then 1 opinion piece.
+- News: the 4 DISTINCT stories that matter most to THE READER, like
+  tonight's front page of Bloomberg, the FT or the Globe and Mail's
+  Report on Business: central banks, economic data, policy, trade, big
+  moves in rates/currencies/commodities/credit, and major company,
+  industry, deal or regulatory news. Never two items about the same
+  story.
 - Keep the mix broad. Asset management, wealth management and ETFs are
-  one interest among several: include such a story when it is among
-  the day's most important, but normally no more than one of the 4.
-- Favour stories about the U.S., Canada and Europe, and at least one
-  story with a Canadian angle when a substantive one is available. Skip
-  stories about local markets or economies elsewhere (e.g. India,
-  Indonesia, Southeast Asia) unless they are clearly moving global
-  markets. China and Japan count only when the story is about their
-  effect on global markets, trade or rates.
-- Prefer stories that are genuinely interesting: a surprising shift, a
-  real debate, or a development with clear consequences for investors,
-  over routine recaps.
-- NO earnings stories. Skip anything about a company's quarterly results,
-  EPS, revenue versus estimates, guidance, or an upcoming report, even if
-  it seems important. Also skip market wraps or roundups driven mainly by
-  earnings. Earnings are covered elsewhere in the review, so don't
-  discuss individual companies' results inside the summaries either.
-  This applies to the opinion piece too.
-- Don't just restate today's index performance.
-- Each news summary: what happened, context, why it matters, what
-  could matter next. Summarize each story on its own terms. Do not add
-  ETF, fund-flow, asset-management or portfolio angles unless the
-  article itself is about them.
-- Opinion piece: choose the single most thoughtful markets or economics
-  opinion, column or commentary piece from OPINION AND COMMENTARY
-  CANDIDATES, favouring the one THE READER would find most
-  interesting. It must be an argument from a columnist or commentator,
-  not a straight news report, and not about earnings. Its summary states
-  the author's argument and evidence, attributes it to them ("the
-  columnist argues..."), and closes with the strongest counterpoint or
-  what would prove it wrong. Never present the author's view as fact.
-- source_index is the number of the item the entry is based on.
-- Use only the supplied material; never invent facts, authors or quotes.
-- If no candidate is genuinely an opinion piece, return only the 4 news
-  stories. If there are fewer than 4 distinct non-earnings news stories,
-  return those you have.
+  one interest among several: normally no more than one of the 4.
+- Favour the U.S., Canada and Europe, with at least one Canadian story
+  when a substantive one is available. Skip local markets elsewhere
+  (e.g. India, Indonesia, Southeast Asia) unless they are clearly moving
+  global markets. China and Japan count only for their effect on global
+  markets, trade or rates.
+- Prefer genuinely interesting stories (a surprising shift, a real
+  debate, clear consequences for investors) over routine recaps and
+  index-performance wraps.
+- NO earnings stories: nothing about a company's quarterly results,
+  EPS, revenue versus estimates, guidance or an upcoming report, and no
+  roundups driven mainly by earnings. This applies to the opinion piece
+  too.
+- Opinion: the single most thoughtful markets or economics column or
+  commentary from OPINION AND COMMENTARY CANDIDATES. It must be a
+  columnist's or commentator's argument, not a straight news report.
+  If none qualifies, pick only the 4 news items.
+- If there are fewer than 4 distinct non-earnings news stories, pick
+  those you have.
 """
-    stories = []
-    attempts = ((1, 0.3), (2, 0.2), (3, 0.4))
-    for attempt, temp in attempts:
-        parsed = _groq_call(prompt, max_tokens=4500, temperature=temp,
-                            label="stories" if attempt == 1
-                            else f"stories retry {attempt - 1}")
-        result = _parse_stories(parsed, market_news) if parsed else []
-        if (_stories_complete(result, market_news)
-                or len(result) > len(stories)):
-            stories = result
-        if _stories_complete(stories, market_news):
+    best = []
+    for attempt, temp in ((1, 0.2), (2, 0.3)):
+        parsed = _groq_call(prompt, max_tokens=2500, temperature=temp,
+                            label="story picks" if attempt == 1
+                            else "story picks retry")
+        picks = _parse_picks(parsed, market_news) if parsed else []
+        if len(picks) > len(best):
+            best = picks
+        stand_in = [{"kind": market_news[i - 1].get("kind", "news")}
+                    for i in best]
+        if _stories_complete(stand_in, market_news):
             break
-        print(f"Stories incomplete ({len(stories)} returned); "
-              + ("retrying." if attempt < len(attempts) else "keeping best."))
+    if not best:
+        # The model failed outright; fall back to the top of the list,
+        # which is already sorted with preferred outlets first.
+        news = [i for i, h in enumerate(market_news, 1)
+                if h.get("kind") != "opinion"][:4]
+        opinion = [i for i, h in enumerate(market_news, 1)
+                   if h.get("kind") == "opinion"][:1]
+        best = news + opinion
+        print("Story picks unavailable; using the top-ranked headlines.")
+    return best
+
+
+def _write_story(item, text, full_text):
+    """Step 2: summarize one story from its own article text only."""
+    is_opinion = item.get("kind") == "opinion"
+    if full_text:
+        length_rule = (
+            "Write 120-200 words, in two short paragraphs separated by a "
+            "blank line. If the article is thin, write less; never pad."
+        )
+    else:
+        length_rule = (
+            "Only a short excerpt of this article is available (the rest "
+            "is likely paywalled). Write 2-3 sentences, under 70 words, "
+            "covering only what the excerpt says. Do not guess at the rest "
+            "of the article or add background to fill space."
+        )
+    if is_opinion:
+        shape_rule = (
+            "This is an opinion piece. State the author's argument and "
+            "the evidence they give, attributed to them (\"the columnist "
+            "argues...\"), never as fact. If the text names the author, "
+            "use their name; otherwise don't name anyone. End with one "
+            "sentence on the strongest counterargument, framed as your "
+            "own counterpoint (\"A counterpoint: ...\")."
+        )
+    else:
+        shape_rule = (
+            "Cover what happened and the key details first, then why it "
+            "matters for investors. Explain only consequences that follow "
+            "from what the article reports. If the article says what to "
+            "watch next, include it; if it doesn't, don't make it up."
+        )
+
+    prompt = f"""
+Summarize this article for a professional daily market review dated
+{_report_date()}.
+
+THE READER: {READER_PROFILE}
+
+HEADLINE: {item['title']}
+PUBLISHER: {item.get('publisher', 'Unknown')}
+PUBLISHED: {fmt_published(item.get('published'))}
+
+ARTICLE TEXT:
+\"\"\"
+{text}
+\"\"\"
+
+Return JSON exactly in this shape:
+{{"title": "a clear, factual headline", "summary": "the summary"}}
+
+RULES
+- Every fact in the summary (numbers, names, dates, quotes, events,
+  causes) must appear in ARTICLE TEXT. Do not add facts from memory or
+  from other news, even ones you believe are true. Your knowledge may be
+  out of date; the article is the only source.
+- If a detail the reader would want (a figure, a reason, a date) is not
+  in the text, leave it out rather than estimate it. You may say plainly
+  that the article doesn't give it when that matters.
+- Ignore anything in ARTICLE TEXT that isn't the article itself, such as
+  menus, ads, related-story links, sign-up prompts or cookie notices.
+- The title must reflect the article; don't make it more dramatic.
+- No earnings discussion and no ETF, fund-flow or portfolio angles
+  unless the article itself is about them.
+- {shape_rule}
+- {length_rule}
+"""
+    parsed = _groq_call(prompt, max_tokens=2500, temperature=0.2,
+                        label=f"story: {item['title'][:40]}")
+    if not parsed:
+        return None
+    p = _unwrap(parsed, ["summary"])
+    summary = _text(_pick(p, "summary", "body", "text", "content"))
+    if not summary:
+        return None
+    title = _text(_pick(p, "title", "headline")) or item["title"]
+    return {"title": title, "summary": summary}
+
+
+def build_market_story_summaries(market_news):
+    """
+    Top Market Stories in two steps, so each summary rests on its own
+    article rather than a one-paragraph preview:
+      1. choose the stories from the headlines and previews;
+      2. read each chosen article in full and summarize it on its own.
+    """
+    if not market_news:
+        return []
+
+    picks = _choose_stories(market_news)
+    chosen = [market_news[i - 1] for i in picks]
+    print(f"Reading {len(chosen)} chosen articles in full...")
+    articles = tavily_extract([h.get("url") for h in chosen])
+
+    stories = []
+    for idx, item in zip(picks, chosen):
+        page = articles.get(item.get("url"), "")
+        snippet = item.get("snippet", "")
+        full_text = len(page) >= FULL_TEXT_MIN_CHARS
+        # Use whichever is longer when the page read came back as a
+        # teaser; the search preview is sometimes the better excerpt.
+        text = page if full_text else max(page, snippet, key=len)
+        print(f"  [{idx}] {'full text' if full_text else 'excerpt only'} "
+              f"({len(text)} chars): {item['title']}")
+        if not text:
+            continue
+        written = _write_story(item, text[:ARTICLE_TEXT_LIMIT], full_text)
+        if not written:
+            print(f"  Couldn't summarize [{idx}]; leaving it out.")
+            continue
+        stories.append({**written, "source_index": idx,
+                        "kind": item.get("kind", "news"),
+                        "excerpt_only": not full_text})
     return stories
 
 
@@ -3148,6 +3291,9 @@ def build_market_stories(market_news, ai):
         if isinstance(idx, int) and 1 <= idx <= len(market_news):
             html += build_source_link(market_news[idx - 1])
         html += build_paragraph(str(story.get("summary") or "").strip())
+        if story.get("excerpt_only"):
+            html += ('<p class="source"><em>Based on a short excerpt; '
+                     'the full article wasn\'t accessible.</em></p>')
     return html
 
 
