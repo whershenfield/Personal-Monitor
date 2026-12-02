@@ -2547,6 +2547,69 @@ ARTICLE_TEXT_LIMIT = 7000
 # Below this, the "article" is really a teaser (usually a paywall), and
 # the summary is kept short rather than padded.
 FULL_TEXT_MIN_CHARS = 1500
+# When a story is written from several articles, the total text the
+# writer sees across all of them (same Groq allowance as above).
+COMBINED_TEXT_LIMIT = 11000
+# Most full-text articles used for one story, including the lead.
+MAX_STORY_SOURCES = 3
+# Other headlines on the same story that are read alongside each pick.
+MAX_RELATED_PER_STORY = 3
+
+# Outlets whose articles usually can't be read in full. They can still
+# be picked (they often have the story first), but the extra search for
+# fuller coverage skips them. Override in config.PAYWALLED_DOMAINS.
+DEFAULT_PAYWALLED_DOMAINS = [
+    "bloomberg.com", "wsj.com", "ft.com", "barrons.com", "economist.com",
+    "nytimes.com", "theglobeandmail.com", "reuters.com",
+]
+PAYWALLED_DOMAINS = getattr(config, "PAYWALLED_DOMAINS",
+                            DEFAULT_PAYWALLED_DOMAINS)
+
+
+def _search_title(title):
+    """A headline without the ' - Publisher' / ' | Publisher' tail."""
+    title = str(title or "")
+    for sep in (" | ", " - ", " — "):
+        head, _, tail = title.rpartition(sep)
+        if head and len(tail) <= 40:
+            title = head
+    return title.strip()
+
+
+def find_more_coverage(item, tried_urls, want=2):
+    """
+    For a story whose own article couldn't be read, look for the same
+    story from outlets that can be read in full. Returns a list of
+    (headline, article_text). Costs about 2-3 Tavily credits.
+    """
+    query = _search_title(item.get("title"))
+    if not query:
+        return []
+    skip = list(dict.fromkeys(list(PAYWALLED_DOMAINS)
+                              + list(NEWS_EXCLUDE_DOMAINS)))
+    readable = [d for d in NEWS_DOMAINS
+                if not _from_domain("https://" + d, PAYWALLED_DOMAINS)]
+    found = []
+    if readable:
+        found = tavily_search(query, days=2, max_results=5, depth="basic",
+                              include_domains=readable)
+    if not found:
+        found = tavily_search(query, days=2, max_results=5, depth="basic",
+                              exclude_domains=skip)
+    found = [h for h in dedupe_headlines(found)
+             if h.get("url") not in tried_urls
+             and not _from_domain(h.get("url"), skip)
+             and not is_low_value(h)
+             and not is_earnings_story(h)
+             and is_recent(h, 54)][:4]
+    if not found:
+        print(f"    No extra coverage found for: {query}")
+        return []
+    pages = tavily_extract([h["url"] for h in found])
+    out = [(h, pages[h["url"]]) for h in found
+           if len(pages.get(h["url"], "")) >= FULL_TEXT_MIN_CHARS]
+    print(f"    Extra coverage: {len(out)} readable of {len(found)} found")
+    return out[:want]
 
 
 def tavily_extract(urls):
@@ -2616,6 +2679,35 @@ def _parse_picks(parsed, market_news):
     return news[:4] + opinion
 
 
+def _parse_related(parsed, market_news, picks):
+    """
+    {pick: [other headline numbers on the same story]}, news picks only.
+    A headline is attached to at most one pick and never to another pick.
+    """
+    raw = _pick(_unwrap(parsed, ["picks"]), "picks", "stories", "selected")
+    if isinstance(raw, dict):
+        raw = list(raw.values())
+    related, used = {}, set(picks)
+    for p in raw if isinstance(raw, list) else []:
+        if not isinstance(p, dict):
+            continue
+        idx = _as_int_list(_pick(p, "source_index", "source", "index"))
+        idx = idx[0] if idx else None
+        if idx not in picks or market_news[idx - 1].get("kind") == "opinion":
+            continue
+        same = []
+        for j in _as_int_list(_pick(p, "same_story", "related", "also")):
+            if (isinstance(j, int) and 1 <= j <= len(market_news)
+                    and j not in used
+                    and market_news[j - 1].get("kind") != "opinion"
+                    and not is_earnings_story(market_news[j - 1])):
+                same.append(j)
+                used.add(j)
+        if same:
+            related[idx] = same[:MAX_RELATED_PER_STORY]
+    return related
+
+
 def _stories_complete(stories, market_news):
     """Four news stories plus one opinion piece, when the sources allow it."""
     have_opinion = any(h.get("kind") == "opinion" for h in market_news)
@@ -2655,10 +2747,17 @@ OPINION AND COMMENTARY CANDIDATES:
 {block("opinion")}
 
 Return JSON exactly in this shape:
-{{"picks": [{{"source_index": 1}}]}}
+{{"picks": [{{"source_index": 1, "same_story": [7, 12]}}]}}
 
 RULES
 - Pick 5: the 4 news items that matter most, then 1 opinion piece.
+- same_story: for each NEWS pick, list every other NEWS HEADLINES number
+  that reports the SAME specific event (the same data release,
+  announcement, decision, deal or market move), so the summary can draw
+  on all of them. Same broad theme is not enough: a story about
+  Treasury yields and a story about the Fed's next meeting are
+  different stories unless both are about the same development. Use []
+  if there are none, and always [] for the opinion pick.
 - News: the 4 DISTINCT stories that matter most to THE READER, like
   tonight's front page of Bloomberg, the FT or the Globe and Mail's
   Report on Business: central banks, economic data, policy, trade, big
@@ -2686,7 +2785,7 @@ RULES
 - If there are fewer than 4 distinct non-earnings news stories, pick
   those you have.
 """
-    best = []
+    best, best_related = [], {}
     for attempt, temp in ((1, 0.2), (2, 0.3)):
         parsed = _groq_call(prompt, max_tokens=2500, temperature=temp,
                             label="story picks" if attempt == 1
@@ -2694,6 +2793,7 @@ RULES
         picks = _parse_picks(parsed, market_news) if parsed else []
         if len(picks) > len(best):
             best = picks
+            best_related = _parse_related(parsed, market_news, picks)
         stand_in = [{"kind": market_news[i - 1].get("kind", "news")}
                     for i in best]
         if _stories_complete(stand_in, market_news):
@@ -2706,14 +2806,40 @@ RULES
         opinion = [i for i, h in enumerate(market_news, 1)
                    if h.get("kind") == "opinion"][:1]
         best = news + opinion
+        best_related = {}
         print("Story picks unavailable; using the top-ranked headlines.")
-    return best
+    for idx, same in best_related.items():
+        print(f"  [{idx}] same story as: {same}")
+    return best, best_related
 
 
-def _write_story(item, text, full_text):
-    """Step 2: summarize one story from its own article text only."""
+def _sources_block(sources, per_source):
+    """The article texts, numbered, for the writer prompt."""
+    out = []
+    for n, (h, text) in enumerate(sources, start=1):
+        out.append(
+            f"SOURCE {n}: {h['title']}\n"
+            f"PUBLISHER: {h.get('publisher', 'Unknown')} | "
+            f"PUBLISHED: {fmt_published(h.get('published'))}\n"
+            f'"""\n{text[:per_source]}\n"""'
+        )
+    return "\n\n".join(out)
+
+
+def _write_story(item, sources, full_text, n_full=1):
+    """
+    Step 2: summarize one story from its own article text, plus any other
+    articles on the same story. sources is [(headline, text)], lead first.
+    """
     is_opinion = item.get("kind") == "opinion"
-    if full_text:
+    multi = len(sources) > 1
+    if full_text and n_full >= 2:
+        length_rule = (
+            "Write 150-250 words, in two or three short paragraphs "
+            "separated by blank lines. If the sources are thin, write "
+            "less; never pad."
+        )
+    elif full_text:
         length_rule = (
             "Write 120-200 words, in two short paragraphs separated by a "
             "blank line. If the article is thin, write less; never pad."
@@ -2742,39 +2868,59 @@ def _write_story(item, text, full_text):
             "watch next, include it; if it doesn't, don't make it up."
         )
 
+    if multi:
+        source_rule = (
+            "SOURCE 1 is the story you are summarizing. The other sources "
+            "are other outlets' coverage that may be of the same story. "
+            "Use a source only where it reports the same story as SOURCE 1; "
+            "ignore any that are about something else. Combine them into "
+            "one summary, not a source-by-source list. If sources give "
+            "different figures or accounts of the same thing, don't pick "
+            "one silently: give both briefly, naming each outlet."
+        )
+        intro = ("Summarize this story for a professional daily market "
+                 "review dated")
+        shape = ('{"title": "a clear, factual headline", "summary": "the '
+                 'summary", "sources_used": [1, 2]}')
+        used_rule = ("- sources_used: the numbers of every source the "
+                     "summary actually draws on.")
+    else:
+        source_rule = "SOURCE 1 is the only source."
+        intro = ("Summarize this article for a professional daily market "
+                 "review dated")
+        shape = '{"title": "a clear, factual headline", "summary": "the summary"}'
+        used_rule = ""
+    per_source = (ARTICLE_TEXT_LIMIT if not multi
+                  else max(2500, COMBINED_TEXT_LIMIT // len(sources)))
+
     prompt = f"""
-Summarize this article for a professional daily market review dated
-{_report_date()}.
+{intro} {_report_date()}.
 
 THE READER: {READER_PROFILE}
 
-HEADLINE: {item['title']}
-PUBLISHER: {item.get('publisher', 'Unknown')}
-PUBLISHED: {fmt_published(item.get('published'))}
-
-ARTICLE TEXT:
-\"\"\"
-{text}
-\"\"\"
+{_sources_block(sources, per_source)}
 
 Return JSON exactly in this shape:
-{{"title": "a clear, factual headline", "summary": "the summary"}}
+{shape}
 
 RULES
+- {source_rule}
 - Every fact in the summary (numbers, names, dates, quotes, events,
-  causes) must appear in ARTICLE TEXT. Do not add facts from memory or
-  from other news, even ones you believe are true. Your knowledge may be
-  out of date; the article is the only source.
+  causes) must appear in the source text above. Do not add facts from
+  memory or from other news, even ones you believe are true. Your
+  knowledge may be out of date; the sources are the only record.
 - If a detail the reader would want (a figure, a reason, a date) is not
-  in the text, leave it out rather than estimate it. You may say plainly
-  that the article doesn't give it when that matters.
-- Ignore anything in ARTICLE TEXT that isn't the article itself, such as
-  menus, ads, related-story links, sign-up prompts or cookie notices.
-- The title must reflect the article; don't make it more dramatic.
+  in the sources, leave it out rather than estimate it. You may say
+  plainly that the coverage doesn't give it when that matters.
+- Ignore anything in the source text that isn't the article itself,
+  such as menus, ads, related-story links, sign-up prompts or cookie
+  notices.
+- The title must reflect the story; don't make it more dramatic.
 - No earnings discussion and no ETF, fund-flow or portfolio angles
-  unless the article itself is about them.
+  unless the story itself is about them.
 - {shape_rule}
 - {length_rule}
+{used_rule}
 """
     parsed = _groq_call(prompt, max_tokens=2500, temperature=0.2,
                         label=f"story: {item['title'][:40]}")
@@ -2785,37 +2931,88 @@ RULES
     if not summary:
         return None
     title = _text(_pick(p, "title", "headline")) or item["title"]
-    return {"title": title, "summary": summary}
+    used = [n for n in _as_int_list(_pick(p, "sources_used", "sources"))
+            if 1 <= n <= len(sources)]
+    # The lead is always credited; others only if the writer used them.
+    # If the writer didn't say, credit everything it was given.
+    used = sorted(set(used) | {1}) if used else list(range(1, len(sources) + 1))
+    return {"title": title, "summary": summary,
+            "sources": [sources[n - 1][0] for n in used]}
 
 
 def build_market_story_summaries(market_news):
     """
-    Top Market Stories in two steps, so each summary rests on its own
-    article rather than a one-paragraph preview:
-      1. choose the stories from the headlines and previews;
-      2. read each chosen article in full and summarize it on its own.
+    Top Market Stories in two steps, so each summary rests on full
+    articles rather than one-paragraph previews:
+      1. choose the stories from the headlines and previews, noting other
+         headlines that cover the same story;
+      2. read the chosen articles and their same-story companions in
+         full, and summarize each story from that combined coverage. If
+         none of it can be read (paywalls), search once more for the same
+         story from outlets that can be read before settling for a
+         short excerpt-based summary.
     """
     if not market_news:
         return []
 
-    picks = _choose_stories(market_news)
+    picks, related = _choose_stories(market_news)
     chosen = [market_news[i - 1] for i in picks]
-    print(f"Reading {len(chosen)} chosen articles in full...")
-    articles = tavily_extract([h.get("url") for h in chosen])
+    urls = [h.get("url") for h in chosen]
+    for idx in picks:
+        urls += [market_news[j - 1].get("url") for j in related.get(idx, [])]
+    urls = [u for u in dict.fromkeys(urls) if u]
+    print(f"Reading {len(urls)} articles in full "
+          f"({len(chosen)} chosen, {len(urls) - len(chosen)} same-story)...")
+    articles = {}
+    for start in range(0, len(urls), 20):
+        articles.update(tavily_extract(urls[start:start + 20]))
+    tried = set(urls)
 
     stories = []
     for idx, item in zip(picks, chosen):
-        page = articles.get(item.get("url"), "")
-        snippet = item.get("snippet", "")
-        full_text = len(page) >= FULL_TEXT_MIN_CHARS
-        # Use whichever is longer when the page read came back as a
-        # teaser; the search preview is sometimes the better excerpt.
-        text = page if full_text else max(page, snippet, key=len)
-        print(f"  [{idx}] {'full text' if full_text else 'excerpt only'} "
-              f"({len(text)} chars): {item['title']}")
-        if not text:
+        is_opinion = item.get("kind") == "opinion"
+        group = [item] + [market_news[j - 1] for j in related.get(idx, [])]
+
+        # Full-text articles, lead first.
+        full = [(h, articles[h["url"]]) for h in group
+                if len(articles.get(h.get("url"), "")) >= FULL_TEXT_MIN_CHARS]
+        lead_full = bool(full) and full[0][0] is item
+
+        if not full and not is_opinion:
+            print(f"  [{idx}] no readable article; searching for more "
+                  f"coverage...")
+            full = find_more_coverage(item, tried)
+            tried.update(h["url"] for h, _ in full)
+
+        if full:
+            # The lead headline defines the story, so it goes first even
+            # when only its teaser could be read.
+            if lead_full:
+                sources = full[:MAX_STORY_SOURCES]
+            else:
+                page = articles.get(item.get("url"), "")
+                teaser = max(page, item.get("snippet", ""), key=len)
+                sources = ([(item, teaser)] if teaser else []) \
+                    + full[:MAX_STORY_SOURCES - (1 if teaser else 0)]
+            full_text = True
+        else:
+            # Nothing readable anywhere: short summary from the excerpts.
+            sources = []
+            for h in group:
+                page = articles.get(h.get("url"), "")
+                excerpt = max(page, h.get("snippet", ""), key=len)
+                if excerpt:
+                    sources.append((h, excerpt))
+            full_text = False
+
+        n_full = sum(1 for _, t in sources if len(t) >= FULL_TEXT_MIN_CHARS)
+        print(f"  [{idx}] {'full text' if full_text else 'excerpt only'}: "
+              f"{len(sources)} source(s), {n_full} full — {item['title']}")
+        for h, t in sources:
+            print(f"      {h.get('publisher')}: {len(t)} chars")
+        if not sources:
             continue
-        written = _write_story(item, text[:ARTICLE_TEXT_LIMIT], full_text)
+        written = _write_story(item, sources, full_text, n_full)
         if not written:
             print(f"  Couldn't summarize [{idx}]; leaving it out.")
             continue
@@ -3288,7 +3485,14 @@ def build_market_stories(market_news, ai):
         elif title:
             html += f"<h2>{title}</h2>"
         idx = story.get("source_index")
-        if isinstance(idx, int) and 1 <= idx <= len(market_news):
+        sources = story.get("sources") or []
+        if len(sources) > 1:
+            html += ('<p class="source">Sources: '
+                     + " · ".join(_inline_source(h) for h in sources)
+                     + "</p>")
+        elif sources:
+            html += build_source_link(sources[0])
+        elif isinstance(idx, int) and 1 <= idx <= len(market_news):
             html += build_source_link(market_news[idx - 1])
         html += build_paragraph(str(story.get("summary") or "").strip())
         if story.get("excerpt_only"):
