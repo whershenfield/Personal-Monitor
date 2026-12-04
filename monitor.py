@@ -1283,20 +1283,36 @@ def gather_market_news(limit=20, opinion_limit=8, tech_limit=8):
     opinions = [h for h in opinions
                 if is_recent(h, max(54, window)) and not is_earnings_story(h)
                 and not is_off_interest(h)]
-    # Prefer pieces that are clearly labelled opinion; otherwise let the
-    # AI judge from the commentary search results.
-    labelled = [h for h in opinions if looks_like_opinion(h)]
-    opinions = labelled or opinions
     titles = {h["title"].strip().lower() for h in results}
     opinions = [h for h in _preferred_first(dedupe_headlines(opinions))
-                if h["title"].strip().lower() not in titles][:opinion_limit]
+                if h["title"].strip().lower() not in titles]
+    # Clearly labelled opinion pieces first, then other commentary results.
+    opinions.sort(key=lambda h: not looks_like_opinion(h))
+
+    # Only offer opinion pieces whose full text can be read. An opinion
+    # column is too specific for other outlets to cover the same story, so
+    # a paywalled one could only ever get a one-paragraph summary.
+    candidates = opinions[:OPINION_READ_LIMIT]
+    texts = tavily_extract([h.get("url") for h in candidates])
+    readable = []
+    for h in candidates:
+        text = texts.get(h.get("url"), "")
+        if len(text) >= FULL_TEXT_MIN_CHARS:
+            h["full_text"] = text
+            readable.append(h)
+    unreadable = len(candidates) - len(readable)
+    # Prefer pieces that are clearly labelled opinion; otherwise let the
+    # AI judge from the readable commentary search results.
+    labelled = [h for h in readable if looks_like_opinion(h)]
+    opinions = (labelled or readable)[:opinion_limit]
     for h in opinions:
         h["kind"] = "opinion"
 
     print(
         f"Market news: {len(results)} stories ({len(tech)} from the tech "
-        f"search), {len(opinions)} opinion "
-        f"candidates ({len(labelled)} clearly labelled), "
+        f"search), {len(opinions)} readable opinion "
+        f"candidates ({len(labelled)} clearly labelled, {unreadable} "
+        f"dropped as unreadable), "
         f"{len(dropped)} earnings and {len(off_topic)} excluded-outlet "
         f"headlines removed"
     )
@@ -2816,6 +2832,9 @@ ARTICLE_TEXT_LIMIT = 7000
 # Below this, the "article" is really a teaser (usually a paywall), and
 # the summary is kept short rather than padded.
 FULL_TEXT_MIN_CHARS = 1500
+# How many opinion candidates to try reading before the picks are made;
+# only those that can be read in full are offered (one Tavily request).
+OPINION_READ_LIMIT = 20
 # When a story is written from several articles, the total text the
 # writer sees across all of them (same allowance as above).
 COMBINED_TEXT_LIMIT = 11000
@@ -3245,11 +3264,14 @@ def build_market_story_summaries(market_news):
     for idx in picks:
         urls += [market_news[j - 1].get("url") for j in related.get(idx, [])]
     urls = [u for u in dict.fromkeys(urls) if u]
-    print(f"Reading {len(urls)} articles in full "
+    # Opinion pieces were already read when they were gathered.
+    articles = {h["url"]: h["full_text"] for h in chosen
+                if h.get("url") and h.get("full_text")}
+    to_read = [u for u in urls if u not in articles]
+    print(f"Reading {len(to_read)} articles in full "
           f"({len(chosen)} chosen, {len(urls) - len(chosen)} same-story)...")
-    articles = {}
-    for start in range(0, len(urls), 20):
-        articles.update(tavily_extract(urls[start:start + 20]))
+    for start in range(0, len(to_read), 20):
+        articles.update(tavily_extract(to_read[start:start + 20]))
     tried = set(urls)
 
     stories = []
@@ -3262,7 +3284,13 @@ def build_market_story_summaries(market_news):
                 if len(articles.get(h.get("url"), "")) >= FULL_TEXT_MIN_CHARS]
         lead_full = bool(full) and full[0][0] is item
 
-        if not full and not is_opinion:
+        if not full and is_opinion:
+            # Opinion pieces are only offered when readable, so this
+            # shouldn't happen; never fall back to an excerpt for one.
+            print(f"  [{idx}] opinion piece couldn't be read; leaving it "
+                  f"out.")
+            continue
+        if not full:
             print(f"  [{idx}] no readable article; searching for more "
                   f"coverage...")
             full = find_more_coverage(item, tried)
