@@ -7,7 +7,7 @@ An automated end-of-day market report, delivered by email after the U.S./CAN clo
 1. **Executive Summary**: the day's key takeaways across equities, rates, sectors, factors and earnings.
 2. **Market Dashboard**: major indices, weighted returns for model portfolios, sector and factor/style performance, tracked stocks, and a company-by-company review that explains each move relative to its market and sector.
 3. **Rates, Macro & Cross-Asset**: 2Y, 10Y and 30Y Treasury yields, the 2s10s spread, the dollar, gold, Brent crude and the VIX, plus a chart of the three yields and the 2s10s spread over the last 90 days (adjustable).
-4. **Top Market Stories**: four of the day's most important non-earnings stories plus one opinion piece, each with a source link. The mix is kept broad (central banks, data, policy, trade, rates, currencies, commodities, credit, and major company and deal news), with at least one Canadian story when a substantive one is available.
+4. **Top Market Stories**: the four most important non-earnings stories since the last report (markets, the economy or a big tech/AI story) plus one opinion piece, each with a source link. Monday's edition covers the weekend. The mix is kept broad (central banks, data, policy, trade, rates, currencies, commodities, credit, and major company and deal news), with at least one Canadian story when a substantive one is available.
 5. **Earnings Recap**: the largest companies that just reported, with results versus expectations and the stock's reaction, including after-hours moves for after-close reporters.
 6. **Investment Implications**: bull case, bear case and a key question to monitor.
 7. **Looking Ahead**: previews of major earnings in the next two business days, macro developments to watch, and a forward view on the broader market outlook.
@@ -103,6 +103,8 @@ You can also add these optional settings to `config.py`:
 | `RECENT_EARNINGS_MIN_CAP` | Minimum market cap for the earnings recap |
 | `UPCOMING_EARNINGS_MIN_CAP` | Minimum market cap for upcoming earnings |
 | `UPCOMING_EARNINGS_DAYS` | How many business days ahead to look for earnings |
+| `TECH_NEWS_QUERIES` | Replace the default searches for tech and AI stories |
+| `TECH_NEWS_DOMAINS` | Tech outlets searched for tech and AI stories, on top of the usual news outlets |
 
 ## Running locally
 
