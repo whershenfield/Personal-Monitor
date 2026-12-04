@@ -1,4 +1,5 @@
 import smtplib
+import math
 import json
 import os
 import csv
@@ -1147,7 +1148,16 @@ DEFAULT_NEWS_EXCLUDE_DOMAINS = [
     "vietnamnews.vn", "dawn.com", "tribune.com.pk",
 ]
 
+# Extra outlets searched for tech and AI news, on top of the ones above
+# (big tech stories often break at tech outlets before the business press).
+DEFAULT_TECH_NEWS_DOMAINS = [
+    "techcrunch.com", "theverge.com", "theinformation.com", "wired.com",
+    "arstechnica.com", "semafor.com", "platformer.news", "404media.co",
+]
+
 READER_PROFILE = getattr(config, "READER_PROFILE", DEFAULT_READER_PROFILE)
+TECH_NEWS_DOMAINS = getattr(config, "TECH_NEWS_DOMAINS",
+                            DEFAULT_TECH_NEWS_DOMAINS)
 NEWS_DOMAINS = getattr(config, "NEWS_DOMAINS", DEFAULT_NEWS_DOMAINS)
 NEWS_EXCLUDE_DOMAINS = getattr(config, "NEWS_EXCLUDE_DOMAINS",
                                DEFAULT_NEWS_EXCLUDE_DOMAINS)
@@ -1167,16 +1177,18 @@ def is_off_interest(headline):
     return _from_domain(headline.get("url"), NEWS_EXCLUDE_DOMAINS)
 
 
-def _focused_search(queries, days, per_query=10, min_results=12):
+def _focused_search(queries, days, per_query=10, min_results=12,
+                    domains=None):
     """
     Search the preferred outlets first. If that comes back thin, widen to
     the whole web (minus excluded outlets) so the section isn't empty.
     """
+    domains = NEWS_DOMAINS if domains is None else domains
     results = []
     for query in queries:
         results.extend(tavily_search(
             query, days=days, max_results=per_query,
-            include_domains=NEWS_DOMAINS or None,
+            include_domains=domains or None,
             exclude_domains=NEWS_EXCLUDE_DOMAINS or None,
         ))
     if len(dedupe_headlines(results)) < min_results:
@@ -1189,21 +1201,28 @@ def _focused_search(queries, days, per_query=10, min_results=12):
     return results
 
 
-def _preferred_first(items):
+def _preferred_first(items, domains=None):
     """Newest first, but stories from preferred outlets ahead of others."""
+    domains = NEWS_DOMAINS if domains is None else domains
     items = sort_by_recency(items)
-    return ([h for h in items if _from_domain(h.get("url"), NEWS_DOMAINS)]
+    return ([h for h in items if _from_domain(h.get("url"), domains)]
             + [h for h in items
-               if not _from_domain(h.get("url"), NEWS_DOMAINS)])
+               if not _from_domain(h.get("url"), domains)])
 
 
-def gather_market_news(limit=20, opinion_limit=8):
+def gather_market_news(limit=20, opinion_limit=8, tech_limit=8):
     """
-    Today's major financial-market stories, minus earnings coverage and
-    excluded outlets, plus a separate pool of opinion pieces.
+    Major stories since the last report, from markets, the economy and
+    tech, minus earnings coverage and excluded outlets, plus a separate
+    pool of opinion pieces.
     """
     print("Gathering market news from the web...")
     today = market_today().strftime("%B %d, %Y")
+    # Look back to the last report, so Monday's edition picks up weekend
+    # news instead of only the last day.
+    window = max(news_window_hours(), 30)
+    days = max(1, math.ceil(window / 24))
+    print(f"News window: {window:.0f} hours")
 
     queries = getattr(config, "NEWS_QUERIES", None) or [
         f"Wall Street stocks bonds Federal Reserve markets {today}",
@@ -1216,11 +1235,11 @@ def gather_market_news(limit=20, opinion_limit=8):
         f"AI tech investment big tech markets {today}",
         f"banks mergers deals Wall Street {today}",
     ]
-    results = _focused_search(queries, days=1)
+    results = _focused_search(queries, days=days)
 
-    # Keep only stories from roughly the last day; drop earnings and
-    # stories from excluded outlets.
-    results = [h for h in results if is_recent(h, 30)]
+    # Keep only stories since the last report; drop earnings and stories
+    # from excluded outlets.
+    results = [h for h in results if is_recent(h, window)]
     dropped = [h for h in results if is_earnings_story(h)]
     results = [h for h in results if not is_earnings_story(h)]
     off_topic = [h for h in results if is_off_interest(h)]
@@ -1229,6 +1248,26 @@ def gather_market_news(limit=20, opinion_limit=8):
     found_opinion = [h for h in results if looks_like_opinion(h)]
     results = [h for h in results if not looks_like_opinion(h)]
     results = _preferred_first(dedupe_headlines(results))[:limit]
+
+    # Tech and AI headlines join the same pool, so a big tech story can
+    # win one of the four slots. They're searched separately (including
+    # tech outlets) so they aren't crowded out by markets coverage.
+    tech_queries = getattr(config, "TECH_NEWS_QUERIES", None) or [
+        f"AI OpenAI Anthropic Google Meta Microsoft news {today}",
+        f"big tech news Apple Amazon Nvidia {today}",
+        f"tech industry regulation antitrust AI policy {today}",
+    ]
+    tech_domains = list(dict.fromkeys(list(NEWS_DOMAINS)
+                                      + list(TECH_NEWS_DOMAINS)))
+    tech = _focused_search(tech_queries, days=days, min_results=8,
+                           domains=tech_domains)
+    tech = [h for h in tech
+            if is_recent(h, window) and not is_earnings_story(h)
+            and not is_off_interest(h) and not looks_like_opinion(h)]
+    titles = {h["title"].strip().lower() for h in results}
+    tech = [h for h in _preferred_first(dedupe_headlines(tech), tech_domains)
+            if h["title"].strip().lower() not in titles][:tech_limit]
+    results += tech
     for h in results:
         h["kind"] = "news"
 
@@ -1239,10 +1278,10 @@ def gather_market_news(limit=20, opinion_limit=8):
         f"Globe and Mail Financial Post opinion economy markets {today}",
     ]
     opinions = list(found_opinion) + _focused_search(
-        opinion_queries, days=2, min_results=6
+        opinion_queries, days=max(2, days), min_results=6
     )
     opinions = [h for h in opinions
-                if is_recent(h, 54) and not is_earnings_story(h)
+                if is_recent(h, max(54, window)) and not is_earnings_story(h)
                 and not is_off_interest(h)]
     # Prefer pieces that are clearly labelled opinion; otherwise let the
     # AI judge from the commentary search results.
@@ -1255,7 +1294,8 @@ def gather_market_news(limit=20, opinion_limit=8):
         h["kind"] = "opinion"
 
     print(
-        f"Market news: {len(results)} stories, {len(opinions)} opinion "
+        f"Market news: {len(results)} stories ({len(tech)} from the tech "
+        f"search), {len(opinions)} opinion "
         f"candidates ({len(labelled)} clearly labelled), "
         f"{len(dropped)} earnings and {len(off_topic)} excluded-outlet "
         f"headlines removed"
@@ -2993,6 +3033,17 @@ RULES
   moves in rates/currencies/commodities/credit, and major company,
   industry, deal or regulatory news. Never two items about the same
   story.
+- Big tech and AI stories compete for these 4 on equal terms: a major
+  AI model or product launch, a big move by an AI lab (OpenAI,
+  Anthropic, Google DeepMind, Meta and the like) or a big tech company,
+  a large deal, funding round or IPO, an important court ruling or
+  regulation, a major outage or breach, or a leadership shake-up. If
+  one is among the biggest stories of the period, the kind a
+  well-informed finance reader would be annoyed to have missed, include
+  it even if it didn't move markets today. Skip routine product news,
+  reviews and minor updates.
+- The headlines cover the period since the last report, so Monday's
+  include the weekend. A big weekend story still counts.
 - Keep the mix broad. Asset management, wealth management and ETFs are
   one interest among several: normally no more than one of the 4.
 - Favour the U.S., Canada and Europe, with at least one Canadian story
