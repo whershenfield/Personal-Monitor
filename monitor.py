@@ -34,7 +34,12 @@ config.EMAIL_PASSWORD = os.environ.get("EMAIL_PASSWORD", config.EMAIL_PASSWORD)
 config.EMAIL_RECIPIENT = os.environ.get(
     "EMAIL_RECIPIENT", ",".join(config.EMAIL_RECIPIENT)
 ).split(",")
-config.GROQ_API_KEY = os.environ.get("GROQ_API_KEY", config.GROQ_API_KEY)
+config.OPENROUTER_API_KEY = os.environ.get(
+    "OPENROUTER_API_KEY", getattr(config, "OPENROUTER_API_KEY", "")
+)
+config.GROQ_API_KEY = os.environ.get(
+    "GROQ_API_KEY", getattr(config, "GROQ_API_KEY", "")
+)
 config.GIST_ID = os.environ.get("GIST_ID", config.GIST_ID)
 config.GIST_TOKEN = os.environ.get("GIST_TOKEN_GITHUB", config.GIST_TOKEN)
 config.TAVILY_API_KEY = os.environ.get(
@@ -1930,8 +1935,165 @@ def gather_lookahead():
 
 
 # ---------------------------------------------------------------------------
-# Groq API
+# AI models
+#
+# The report's commentary is written by the first model in AI_MODELS that
+# answers. If a model is rate-limited, down, or removed, the request falls
+# through to the next one, so a single provider's bad night never stops
+# the email. AI_MODELS can be set in config.py; this is the default.
 # ---------------------------------------------------------------------------
+
+DEFAULT_AI_MODELS = [
+    {"provider": "openrouter",
+     "model": "deepseek/deepseek-v4.1-flash-1017:free",
+     "name": "DeepSeek"},
+    {"provider": "openrouter",
+     "model": "z-ai/glm-5.3-flash:free",
+     "name": "GLM"},
+    {"provider": "groq",
+     "model": "openai/gpt-oss-120b",
+     "name": "gpt-oss"},
+]
+
+AI_PROVIDERS = {
+    "openrouter": {
+        "label": "OpenRouter",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "key_setting": "OPENROUTER_API_KEY",
+        # Requests are counted, not tokens, on OpenRouter's free tier, and
+        # the newer models think for longer before answering. Their hidden
+        # reasoning counts against max_tokens, so give them more room.
+        "token_multiplier": 3,
+        "max_attempts": 3,
+    },
+    "groq": {
+        "label": "Groq",
+        "url": "https://api.groq.com/openai/v1/chat/completions",
+        "key_setting": "GROQ_API_KEY",
+        "token_multiplier": 1,
+        "max_attempts": 6,
+    },
+}
+
+# A model that fails this many separate requests in one run is skipped for
+# the rest of that run, so an outage costs a few minutes, not twenty.
+MAX_MODEL_FAILURES_PER_RUN = 2
+
+_skipped_models = set()
+_skipped_providers = set()
+_model_failures = {}
+# Display names of the models that actually wrote parts of this report,
+# in order of first use, for the email footer.
+AI_MODELS_USED = []
+# Which model wrote each AI request that ended up in the report, keyed by
+# the request's label, with how much text it wrote. A retry overwrites
+# the first attempt; callers that keep the first attempt restore it.
+AI_CONTRIBUTIONS = {}
+
+# Report parts, in email order, and the AI request label(s) behind each.
+# "story" covers every individual "story: <headline>" request.
+AI_REPORT_PARTS = [
+    ("Executive Summary", "overview"),
+    ("Company Review", "tickers"),
+    ("Story Selection", "story picks"),
+    ("Top Market Stories", "story"),
+    ("Earnings Recap", "earnings recap"),
+    ("Earnings Previews", "earnings previews"),
+    ("Investment Implications", "overview"),
+    ("Forward View", "overview"),
+    ("Bottom Line", "overview"),
+]
+# Picking stories is a selection, not writing, so it's named in the note
+# but left out of the percentages.
+AI_UNWRITTEN_LABELS = {"story picks"}
+
+
+def _ai_models():
+    models = getattr(config, "AI_MODELS", None) or DEFAULT_AI_MODELS
+    return [m for m in models if m.get("provider") in AI_PROVIDERS]
+
+
+def ai_credit():
+    """Name(s) of the AI model(s) that wrote this report, for the footer."""
+    names = []
+    for c in AI_CONTRIBUTIONS.values():
+        if c["model"] not in names:
+            names.append(c["model"])
+    return names or AI_MODELS_USED or [m.get("name", m["model"])
+                                       for m in _ai_models()[:1]]
+
+
+def _written_chars(value):
+    """Characters of text in a parsed model reply (all string values)."""
+    if isinstance(value, str):
+        return len(value.strip())
+    if isinstance(value, dict):
+        return sum(_written_chars(v) for v in value.values())
+    if isinstance(value, list):
+        return sum(_written_chars(v) for v in value)
+    return 0
+
+
+def _whole_percentages(amounts):
+    """Round shares to whole percentages that still add up to 100."""
+    total = sum(amounts.values())
+    if not total:
+        return {k: 0 for k in amounts}
+    exact = {k: v * 100 / total for k, v in amounts.items()}
+    result = {k: int(v) for k, v in exact.items()}
+    leftover = 100 - sum(result.values())
+    for k in sorted(exact, key=lambda k: exact[k] - result[k],
+                    reverse=True)[:leftover]:
+        result[k] += 1
+    return result
+
+
+def build_ai_attribution_note():
+    """One line per model: its share of the AI-written text and the
+    report parts it wrote. Empty if no AI text made it into the report."""
+    if not AI_CONTRIBUTIONS:
+        return ""
+
+    def entries_for(key):
+        if key == "story":
+            return [c for k, c in AI_CONTRIBUTIONS.items()
+                    if k.startswith("story: ")]
+        return [AI_CONTRIBUTIONS[key]] if key in AI_CONTRIBUTIONS else []
+
+    chars, parts = {}, {}
+    for key, c in AI_CONTRIBUTIONS.items():
+        chars.setdefault(c["model"], 0)
+        parts.setdefault(c["model"], [])
+        if key not in AI_UNWRITTEN_LABELS:
+            chars[c["model"]] += c["chars"]
+
+    for part, key in AI_REPORT_PARTS:
+        entries = entries_for(key)
+        for model in parts:
+            mine = sum(1 for c in entries if c["model"] == model)
+            if not mine:
+                continue
+            if key == "story" and mine < len(entries):
+                parts[model].append(f"{part} ({mine} of {len(entries)})")
+            else:
+                parts[model].append(part)
+
+    shares = _whole_percentages(chars)
+    lines = [
+        f"<b>{html_escape(model)}</b> {shares[model]}%: "
+        f"{html_escape(', '.join(parts[model]))}"
+        for model in sorted(parts, key=lambda m: -shares[m])
+    ]
+    return "AI-written content, by share of text:<br>" + "<br>".join(lines)
+
+
+def build_sources_credit():
+    """Footer list of data sources, ending with the AI model(s) used."""
+    sources = ["Yahoo Finance", "Tavily", "U.S. Treasury", "Nasdaq", "FRED"]
+    sources += ai_credit()
+    sources = [html_escape(s) for s in sources]
+    return ", ".join(sources[:-1]) + " &amp; " + sources[-1]
+
 
 def _retry_after_seconds(response, default=20.0, cap=65.0):
     header = response.headers.get("retry-after")
@@ -1948,21 +2110,52 @@ def _retry_after_seconds(response, default=20.0, cap=65.0):
     return default
 
 
-def _groq_call(prompt, max_tokens=4000, temperature=0.3, label="ai"):
-    """Call Groq, log useful diagnostics, and parse its JSON response."""
-    api_key = getattr(config, "GROQ_API_KEY", "")
-    if not api_key:
-        print("Groq API key is missing (GROQ_API_KEY).")
-        return None
+def _ai_call(prompt, max_tokens=4000, temperature=0.3, label="ai"):
+    """Ask each configured model in turn until one returns usable JSON."""
+    for entry in _ai_models():
+        model, provider = entry["model"], entry["provider"]
+        name = entry.get("name", model)
+        if model in _skipped_models or provider in _skipped_providers:
+            continue
+        settings = AI_PROVIDERS[provider]
+        api_key = getattr(config, settings["key_setting"], "")
+        if not api_key:
+            print(f"{settings['label']} key missing ({settings['key_setting']}); "
+                  f"skipping {name}.")
+            _skipped_providers.add(provider)
+            continue
+
+        parsed = _call_model(entry, settings, api_key, prompt, max_tokens,
+                             temperature, label)
+        if parsed is not None:
+            if name not in AI_MODELS_USED:
+                AI_MODELS_USED.append(name)
+            key = label[:-len(" retry")] if label.endswith(" retry") else label
+            AI_CONTRIBUTIONS[key] = {"model": name,
+                                     "chars": _written_chars(parsed)}
+            return parsed
+
+        _model_failures[model] = _model_failures.get(model, 0) + 1
+        if _model_failures[model] >= MAX_MODEL_FAILURES_PER_RUN:
+            print(f"{name} has failed {_model_failures[model]} requests; "
+                  f"skipping it for the rest of this run.")
+            _skipped_models.add(model)
+        print(f"[{label}] {name} did not answer; trying the next model.")
+
+    print(f"[{label}] No AI model produced an answer.")
+    return None
+
+
+def _call_model(entry, settings, api_key, prompt, max_tokens, temperature,
+                label):
+    """Call one model, log useful diagnostics, and parse its JSON response."""
+    model, provider = entry["model"], entry["provider"]
+    tag = f"{entry.get('name', model)} [{label}]"
 
     payload = {
-        "model": "openai/gpt-oss-120b",
-        "max_tokens": max_tokens,
+        "model": model,
+        "max_tokens": int(max_tokens * settings["token_multiplier"]),
         "temperature": temperature,
-        # gpt-oss "thinks" before answering, and that hidden reasoning
-        # counts against max_tokens. Medium keeps quality without
-        # crowding out the actual answer.
-        "reasoning_effort": "medium",
         "response_format": {"type": "json_object"},
         "messages": [
             {
@@ -1972,82 +2165,118 @@ def _groq_call(prompt, max_tokens=4000, temperature=0.3, label="ai"):
             {"role": "user", "content": prompt},
         ],
     }
+    # These models "think" before answering. Medium effort keeps quality
+    # without crowding out the actual answer.
+    if provider == "groq":
+        payload["reasoning_effort"] = "medium"
+    else:
+        payload["reasoning"] = {"effort": "medium"}
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    if provider == "openrouter":
+        headers["X-Title"] = REPORT_TITLE
+
     print(
-        f"Calling Groq [{label}]: prompt_length={len(prompt)}, "
-        f"max_tokens={max_tokens}"
+        f"Calling {tag} via {settings['label']}: prompt_length={len(prompt)}, "
+        f"max_tokens={payload['max_tokens']}"
     )
 
     response = None
-    max_attempts = 6
+    max_attempts = settings["max_attempts"]
     for attempt in range(1, max_attempts + 1):
         try:
-            response = requests.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-                json=payload,
-                timeout=180,
-            )
+            response = requests.post(settings["url"], headers=headers,
+                                     json=payload, timeout=240)
         except Exception as e:
-            print(f"Groq request exception: {type(e).__name__}: {e}")
+            print(f"{tag} request exception: {type(e).__name__}: {e}")
+            response = None
             time.sleep(10)
             continue
 
         status = response.status_code
-        print(f"Groq [{label}] HTTP status: {status} (attempt {attempt})")
+        print(f"{tag} HTTP status: {status} (attempt {attempt})")
         if status == 200:
             break
 
         body_text = response.text[:2000]
-        print(f"Groq error body: {body_text}")
+        print(f"{tag} error body: {body_text}")
+        lowered = body_text.lower()
 
-        if status == 400 and ("response_format" in body_text
-                              or "json_validate_failed" in body_text):
-            # JSON mode rejected or the model's output failed validation;
-            # retry once in plain mode and parse the JSON ourselves.
-            payload.pop("response_format", None)
+        if status == 400 and ("response_format" in payload
+                              or "reasoning" in payload
+                              or "reasoning_effort" in payload):
+            # The model rejected an optional setting (JSON mode or the
+            # reasoning level), or its output failed JSON validation;
+            # retry in plain mode and parse the JSON ourselves.
+            for optional in ("response_format", "reasoning", "reasoning_effort"):
+                payload.pop(optional, None)
             continue
+        if status == 404 or "no endpoints found" in lowered:
+            # The model was removed or isn't offered to this account.
+            print(f"{tag}: model unavailable; skipping it for this run.")
+            _skipped_models.add(model)
+            return None
+        if status in (401, 402, 403):
+            print(f"{tag}: {settings['label']} refused the key or account; "
+                  f"skipping {settings['label']} for this run.")
+            _skipped_providers.add(provider)
+            return None
+        if status == 429 and provider == "openrouter" and (
+                "per-day" in lowered or "per day" in lowered):
+            # The free daily allowance is shared by every free model.
+            print("OpenRouter's free daily allowance is used up; "
+                  "skipping OpenRouter for this run.")
+            _skipped_providers.add(provider)
+            return None
         if status in (413, 429) or status >= 500:
             if attempt == max_attempts:
                 break
             wait = _retry_after_seconds(response)
-            if status == 429 and attempt >= 2:
-                # The per-minute token allowance is small, and the wait
-                # Groq suggests is often too short to fit a large request.
+            if provider == "groq" and status == 429 and attempt >= 2:
+                # Groq's per-minute token allowance is small, and the wait
+                # it suggests is often too short to fit a large request.
                 # After the first miss, wait out a full minute so the
                 # allowance has completely refilled.
                 wait = max(wait, 62.0)
-            print(f"Groq rate-limited or busy; waiting {wait:.0f}s.")
+            elif provider != "groq":
+                # Better to move on to the next model than wait long.
+                wait = min(wait, 30.0)
+            print(f"{tag} rate-limited or busy; waiting {wait:.0f}s.")
             time.sleep(wait)
             continue
         return None
 
     if response is None or response.status_code != 200:
-        print(f"Groq [{label}] failed after retries.")
+        print(f"{tag} failed after retries.")
         return None
 
     try:
         body = response.json()
     except Exception as e:
-        print(f"Groq returned non-JSON: {e}; body={response.text[:1000]}")
+        print(f"{tag} returned non-JSON: {e}; body={response.text[:1000]}")
+        return None
+
+    if body.get("error"):
+        print(f"{tag} returned an error: {json.dumps(body['error'])[:1000]}")
         return None
 
     choices = body.get("choices")
     if not isinstance(choices, list) or not choices:
-        print(f"Groq response missing choices: {json.dumps(body)[:2000]}")
+        print(f"{tag} response missing choices: {json.dumps(body)[:2000]}")
         return None
 
     choice = choices[0] or {}
     message = choice.get("message") or {}
     content = message.get("content")
-    print(f"Groq finish_reason: {choice.get('finish_reason')}")
-    print(f"Groq usage: {json.dumps(body.get('usage', {}))}")
+    print(f"{tag} finish_reason: {choice.get('finish_reason')}")
+    print(f"{tag} usage: {json.dumps(body.get('usage', {}))}")
 
     raw = content.strip() if isinstance(content, str) else ""
     if not raw:
-        print(f"Groq returned empty content: {json.dumps(message)[:1000]}")
+        print(f"{tag} returned empty content: {json.dumps(message)[:1000]}")
         return None
 
     if raw.startswith("```"):
@@ -2063,18 +2292,18 @@ def _groq_call(prompt, max_tokens=4000, temperature=0.3, label="ai"):
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError as e:
-        print(f"Groq JSON parse failed: {e}")
-        print(f"Groq raw content (first 4000 chars): {raw[:4000]}")
+        print(f"{tag} JSON parse failed: {e}")
+        print(f"{tag} raw content (first 4000 chars): {raw[:4000]}")
         if choice.get("finish_reason") == "length":
-            print("Groq output hit the token limit.")
+            print(f"{tag} output hit the token limit.")
         return None
 
     if not isinstance(parsed, dict):
-        print(f"Groq JSON top-level was {type(parsed).__name__}, not object.")
+        print(f"{tag} JSON top-level was {type(parsed).__name__}, not object.")
         return None
 
     shape = {k: type(v).__name__ for k, v in parsed.items()}
-    print(f"Groq [{label}] JSON parsed; keys/types={shape}")
+    print(f"{tag} JSON parsed; keys/types={shape}")
     return parsed
 
 
@@ -2322,7 +2551,7 @@ RULES
 - Ignore headlines not about that company's own results.
 - Skip companies with no coverage rather than guessing.
 """
-    parsed = _groq_call(prompt, max_tokens=3500, temperature=0.2,
+    parsed = _ai_call(prompt, max_tokens=3500, temperature=0.2,
                         label="earnings recap")
     if not parsed:
         return []
@@ -2398,7 +2627,7 @@ RULES
 - Be specific to the company; avoid generic lines like "investors will
   watch results closely".
 """
-    parsed = _groq_call(prompt, max_tokens=3000, temperature=0.3,
+    parsed = _ai_call(prompt, max_tokens=3000, temperature=0.3,
                         label="earnings previews")
     if not parsed:
         return {}
@@ -2504,7 +2733,7 @@ RULES
   company-specific cause was found in the coverage reviewed.
 - Use only the information above. Never invent events, figures or dates.
 """
-    parsed = _groq_call(prompt, max_tokens=3500, temperature=0.2,
+    parsed = _ai_call(prompt, max_tokens=3500, temperature=0.2,
                         label="tickers")
     if not parsed:
         return {}
@@ -2541,14 +2770,14 @@ RULES
 # ---------------------------------------------------------------------------
 
 # How much article text the writer sees per story. Long enough for the
-# substance of a news piece, short enough to stay inside Groq's
-# per-minute token allowance.
+# substance of a news piece, short enough to stay inside the per-minute
+# token allowance of Groq, the last-resort model.
 ARTICLE_TEXT_LIMIT = 7000
 # Below this, the "article" is really a teaser (usually a paywall), and
 # the summary is kept short rather than padded.
 FULL_TEXT_MIN_CHARS = 1500
 # When a story is written from several articles, the total text the
-# writer sees across all of them (same Groq allowance as above).
+# writer sees across all of them (same allowance as above).
 COMBINED_TEXT_LIMIT = 11000
 # Most full-text articles used for one story, including the lead.
 MAX_STORY_SOURCES = 3
@@ -2785,15 +3014,18 @@ RULES
 - If there are fewer than 4 distinct non-earnings news stories, pick
   those you have.
 """
-    best, best_related = [], {}
+    best, best_related, best_attribution = [], {}, None
     for attempt, temp in ((1, 0.2), (2, 0.3)):
-        parsed = _groq_call(prompt, max_tokens=2500, temperature=temp,
+        parsed = _ai_call(prompt, max_tokens=2500, temperature=temp,
                             label="story picks" if attempt == 1
                             else "story picks retry")
         picks = _parse_picks(parsed, market_news) if parsed else []
         if len(picks) > len(best):
             best = picks
             best_related = _parse_related(parsed, market_news, picks)
+            best_attribution = AI_CONTRIBUTIONS.get("story picks")
+        elif best_attribution:
+            AI_CONTRIBUTIONS["story picks"] = best_attribution
         stand_in = [{"kind": market_news[i - 1].get("kind", "news")}
                     for i in best]
         if _stories_complete(stand_in, market_news):
@@ -2807,6 +3039,7 @@ RULES
                    if h.get("kind") == "opinion"][:1]
         best = news + opinion
         best_related = {}
+        AI_CONTRIBUTIONS.pop("story picks", None)
         print("Story picks unavailable; using the top-ranked headlines.")
     for idx, same in best_related.items():
         print(f"  [{idx}] same story as: {same}")
@@ -2922,7 +3155,7 @@ RULES
 - {length_rule}
 {used_rule}
 """
-    parsed = _groq_call(prompt, max_tokens=2500, temperature=0.2,
+    parsed = _ai_call(prompt, max_tokens=2500, temperature=0.2,
                         label=f"story: {item['title'][:40]}")
     if not parsed:
         return None
@@ -3153,7 +3386,7 @@ RULES
   the single most important thing to monitor next.
 - Use only the data above; don't invent facts.
 """
-    parsed = _groq_call(prompt, max_tokens=3000, temperature=0.3,
+    parsed = _ai_call(prompt, max_tokens=3000, temperature=0.3,
                         label="overview")
     result = _parse_overview(parsed) if parsed else None
 
@@ -3162,13 +3395,19 @@ RULES
                 or not r["investment_implications"]["bull_case"])
 
     if incomplete(result):
+        first_attribution = AI_CONTRIBUTIONS.get("overview")
         print("Overview incomplete; retrying once.")
-        parsed = _groq_call(prompt, max_tokens=3000, temperature=0.2,
+        parsed = _ai_call(prompt, max_tokens=3000, temperature=0.2,
                             label="overview retry")
         retry = _parse_overview(parsed) if parsed else None
         if retry and (result is None or not incomplete(retry)):
             result = retry
+            first_attribution = None
+        if first_attribution:
+            AI_CONTRIBUTIONS["overview"] = first_attribution
 
+    if result is None:
+        AI_CONTRIBUTIONS.pop("overview", None)
     return result or {
         "executive_summary": [],
         "investment_implications": {
@@ -3892,8 +4131,7 @@ def compose_email(indices, sectors, factors, tickers, portfolio,
 {build_paragraph(ai.get("bottom_line", ""))}
 
 <div class="footer">
-Generated automatically via Yahoo Finance, Tavily, U.S. Treasury, Nasdaq,
-FRED &amp; Groq
+{(build_ai_attribution_note() + "<br><br>") if AI_CONTRIBUTIONS else ""}Generated automatically via {build_sources_credit()}
 </div>
 
 </div></body></html>
