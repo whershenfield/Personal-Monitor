@@ -1,7 +1,17 @@
-GROQ_API_KEY = ""
+OPENROUTER_API_KEY = "" # Leave blank; supplied by the OPENROUTER_API_KEY GitHub secret
+GROQ_API_KEY = "" # Leave blank; supplied by the GROQ_API_KEY GitHub secret
 GIST_ID = ""
 GIST_TOKEN = ""
 TAVILY_API_KEY = ""
+
+# AI models that write the commentary, tried in order. If one is
+# rate-limited, down or removed, the next one takes over, so the email
+# still goes out. "name" is what the email footer credits.
+AI_MODELS = [
+    {"provider": "openrouter", "model": "deepseek/deepseek-v4.1-flash-1017:free", "name": "DeepSeek"},
+    {"provider": "openrouter", "model": "z-ai/glm-5.3-flash:free", "name": "GLM"},
+    {"provider": "groq", "model": "openai/gpt-oss-120b", "name": "gpt-oss"},
+]
 
 REPORT_AUTHOR = "Will Hershenfield" # Your name, shown as "Prepared by ..." next to the date
 
