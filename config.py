@@ -4,9 +4,7 @@ GIST_ID = ""
 GIST_TOKEN = ""
 TAVILY_API_KEY = ""
 
-# AI models that write the commentary, tried in order. If one is
-# rate-limited, down or removed, the next one takes over, so the email
-# still goes out. "name" is what the email footer credits.
+# AI models that write the commentary, tried in order. If one is rate-limited, down or removed, the next one takes over, so the email still goes out. "name" is what the email footer credits.
 AI_MODELS = [
     {"provider": "openrouter", "model": "deepseek/deepseek-v4.1-flash-1017:free", "name": "DeepSeek"},
     {"provider": "openrouter", "model": "z-ai/glm-5.3-flash:free", "name": "GLM"},
