@@ -1,5 +1,5 @@
-OPENROUTER_API_KEY = "" # Leave blank; supplied by the OPENROUTER_API_KEY GitHub secret
-GROQ_API_KEY = "" # Leave blank; supplied by the GROQ_API_KEY GitHub secret
+OPENROUTER_API_KEY = ""
+GROQ_API_KEY = ""
 GIST_ID = ""
 GIST_TOKEN = ""
 TAVILY_API_KEY = ""
