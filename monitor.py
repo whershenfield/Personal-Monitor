@@ -1115,11 +1115,12 @@ DEFAULT_READER_PROFILE = (
     "a Canadian finance student with broad interests "
     "across markets, the economy and business. They hold Canadian, U.S. "
     "and international (developed markets) equity ETFs, as well as "
-    "tracking various companies globally. They care most about the U.S., "
-    "Canada and Europe: the Fed, the Bank of Canada and the ECB, "
-    "Treasury and Canadian yields, the Canadian dollar, oil, trade and "
-    "tariffs, big-tech and AI investment, banks, credit, deals and "
-    "corporate news. The asset-management "
+    "tracking various companies globally. They care most about the U.S. "
+    "and Canada: the Fed, the Bank of Canada, Treasury and Canadian "
+    "yields, the Canadian dollar, oil, trade and tariffs, banks, credit, "
+    "deals and corporate news. From Europe they want only ECB decisions "
+    "and ECB policy signals, not other European news. Tech and AI matter "
+    "only when a story clearly moves broad markets. The asset-management "
     "and ETF industry is one interest among these, not the main lens. "
     "They like stories with a clear 'so what' and thoughtful, "
     "contrarian analysis."
@@ -1150,10 +1151,9 @@ DEFAULT_NEWS_EXCLUDE_DOMAINS = [
 
 # Extra outlets searched for tech and AI news, on top of the ones above
 # (big tech stories often break at tech outlets before the business press).
-DEFAULT_TECH_NEWS_DOMAINS = [
-    "techcrunch.com", "theverge.com", "theinformation.com", "wired.com",
-    "arstechnica.com", "semafor.com", "platformer.news", "404media.co",
-]
+# Empty by default, so tech stories come only from the business press
+# above. Add outlets (e.g. "techcrunch.com") in config.py to widen it.
+DEFAULT_TECH_NEWS_DOMAINS = []
 
 READER_PROFILE = getattr(config, "READER_PROFILE", DEFAULT_READER_PROFILE)
 TECH_NEWS_DOMAINS = getattr(config, "TECH_NEWS_DOMAINS",
@@ -1210,7 +1210,7 @@ def _preferred_first(items, domains=None):
                if not _from_domain(h.get("url"), domains)])
 
 
-def gather_market_news(limit=20, opinion_limit=8, tech_limit=8):
+def gather_market_news(limit=20, opinion_limit=8, tech_limit=3):
     """
     Major stories since the last report, from markets, the economy and
     tech, minus earnings coverage and excluded outlets, plus a separate
@@ -1229,10 +1229,9 @@ def gather_market_news(limit=20, opinion_limit=8, tech_limit=8):
         f"Treasury yields inflation economy investors {today}",
         f"Bank of Canada TSX Canadian dollar economy {today}",
         f"Canada U.S. trade tariffs markets {today}",
-        f"ECB Europe markets economy {today}",
+        f"ECB European Central Bank interest rates Lagarde {today}",
         f"oil gold dollar commodities markets {today}",
         f"asset management ETF fund flows private credit wealth {today}",
-        f"AI tech investment big tech markets {today}",
         f"banks mergers deals Wall Street {today}",
     ]
     results = _focused_search(queries, days=days)
@@ -1253,9 +1252,8 @@ def gather_market_news(limit=20, opinion_limit=8, tech_limit=8):
     # win one of the four slots. They're searched separately (including
     # tech outlets) so they aren't crowded out by markets coverage.
     tech_queries = getattr(config, "TECH_NEWS_QUERIES", None) or [
-        f"AI OpenAI Anthropic Google Meta Microsoft news {today}",
-        f"big tech news Apple Amazon Nvidia {today}",
-        f"tech industry regulation antitrust AI policy {today}",
+        f"megacap tech stocks Nasdaq market moves Nvidia Apple {today}",
+        f"tech antitrust regulation market impact {today}",
     ]
     tech_domains = list(dict.fromkeys(list(NEWS_DOMAINS)
                                       + list(TECH_NEWS_DOMAINS)))
@@ -3052,24 +3050,25 @@ RULES
   moves in rates/currencies/commodities/credit, and major company,
   industry, deal or regulatory news. Never two items about the same
   story.
-- Big tech and AI stories compete for these 4 on equal terms: a major
-  AI model or product launch, a big move by an AI lab (OpenAI,
-  Anthropic, Google DeepMind, Meta and the like) or a big tech company,
-  a large deal, funding round or IPO, an important court ruling or
-  regulation, a major outage or breach, or a leadership shake-up. If
-  one is among the biggest stories of the period, the kind a
-  well-informed finance reader would be annoyed to have missed, include
-  it even if it didn't move markets today. Skip routine product news,
-  reviews and minor updates.
+- Tech and AI: at most ONE of the 4, and only when it clearly matters
+  to broad markets (e.g. a move in the megacaps that drove the index, a
+  very large deal, or regulation with real market consequences). Skip
+  product launches, AI model releases, AI-lab news, funding rounds,
+  outages and leadership changes unless markets reacted to them. If in
+  doubt, pick a non-tech story instead.
 - The headlines cover the period since the last report, so Monday's
   include the weekend. A big weekend story still counts.
 - Keep the mix broad. Asset management, wealth management and ETFs are
   one interest among several: normally no more than one of the 4.
-- Favour the U.S., Canada and Europe, with at least one Canadian story
-  when a substantive one is available. Skip local markets elsewhere
-  (e.g. India, Indonesia, Southeast Asia) unless they are clearly moving
-  global markets. China and Japan count only for their effect on global
-  markets, trade or rates.
+- Favour the U.S. and Canada, with at least one Canadian story when a
+  substantive one is available.
+- Europe: only ECB rate decisions, ECB policy signals or ECB officials'
+  comments on policy. Skip all other European stories (European stock
+  markets, European companies, EU politics, UK news, European economic
+  data) unless the story is clearly moving U.S. or Canadian markets.
+- Skip local markets elsewhere (e.g. India, Indonesia, Southeast Asia)
+  unless they are clearly moving global markets. China and Japan count
+  only for their effect on global markets, trade or rates.
 - Prefer genuinely interesting stories (a surprising shift, a real
   debate, clear consequences for investors) over routine recaps and
   index-performance wraps.
