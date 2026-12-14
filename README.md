@@ -32,12 +32,14 @@ The script runs on GitHub Actions. Each run, it:
 | FRED | Fallback for Treasury yields |
 | Nasdaq earnings calendar | Recent and upcoming earnings |
 | Tavily | News search |
-| Groq (`openai/gpt-oss-120b`) | Written analysis |
+| OpenRouter (best-ranked free model) | Written analysis |
+| Groq (`openai/gpt-oss-120b`) | Fallback for written analysis |
 
 ## Setup
 
 ### 1. Get your API keys and credentials
 
+- **OpenRouter API key**: from [openrouter.ai](https://openrouter.ai/keys). Free models need no credit.
 - **Groq API key**: from [console.groq.com](https://console.groq.com).
 - **Tavily API key**: from [tavily.com](https://tavily.com).
 - **Gmail app password**: for the sending account. This requires 2-step verification on that account. Do not use your regular Gmail password.
@@ -52,6 +54,7 @@ In your repo, go to **Settings → Secrets and variables → Actions** and add:
 
 | Secret | Value |
 | --- | --- |
+| `OPENROUTER_API_KEY` | Your OpenRouter key |
 | `GROQ_API_KEY` | Your Groq key |
 | `TAVILY_API_KEY` | Your Tavily key |
 | `EMAIL_SENDER` | The Gmail address that sends the report |
@@ -105,6 +108,8 @@ You can also add these optional settings to `config.py`:
 | `UPCOMING_EARNINGS_DAYS` | How many business days ahead to look for earnings |
 | `TECH_NEWS_QUERIES` | Replace the default searches for tech and AI stories |
 | `TECH_NEWS_DOMAINS` | Tech outlets searched for tech and AI stories, on top of the usual news outlets |
+
+**Choosing the AI model.** By default, each run ranks the free models on OpenRouter by the benchmark scores OpenRouter publishes (Artificial Analysis's Intelligence Index) and uses the top one, with the next two lined up behind it and gpt-oss on Groq as the last resort. Free models with no published score are skipped. The run log lists the ranking. To change this, use `AI_RANK_BY` (for example `"finance_and_accounting_index"`), `AI_AUTO_PICK_COUNT` and `AI_FALLBACK_MODELS`. To pick models yourself instead, set `AI_AUTO_PICK = False` and list them in `AI_MODELS`.
 
 ## Running locally
 
