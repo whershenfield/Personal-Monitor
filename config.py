@@ -4,10 +4,12 @@ GIST_ID = ""
 GIST_TOKEN = ""
 TAVILY_API_KEY = ""
 
-# AI models that write the commentary, tried in order. If one is rate-limited, down or removed, the next one takes over, so the email still goes out. "name" is what the email footer credits.
-AI_MODELS = [
-    {"provider": "openrouter", "model": "deepseek/deepseek-v4.1-flash-1017:free", "name": "DeepSeek"},
-    {"provider": "openrouter", "model": "z-ai/glm-5.3-flash:free", "name": "GLM"},
+# AI model that writes the commentary. Each run picks the highest-scoring free model on OpenRouter, using the benchmark scores OpenRouter publishes, with the next best lined up behind it. The email footer credits whichever model wrote each part.
+AI_AUTO_PICK = True
+AI_AUTO_PICK_COUNT = 3
+AI_RANK_BY = "intelligence_index" # Or "finance_and_accounting_index" to rank on finance and accounting tasks instead
+
+AI_FALLBACK_MODELS = [
     {"provider": "groq", "model": "openai/gpt-oss-120b", "name": "gpt-oss"},
 ]
 
