@@ -50,7 +50,12 @@ config.TAVILY_API_KEY = os.environ.get(
 MARKET_TZ = pytz.timezone("America/New_York")
 
 
-# Default sector ETF proxies; can be overridden in config.py.
+# ---------------------------------------------------------------------------
+# Report settings. Anything read with getattr(config, ...) is optional and
+# can be set in config.py; otherwise the default here applies.
+# ---------------------------------------------------------------------------
+
+# Sector ETF proxies.
 DEFAULT_SECTOR_ETFS = {
     "Information Technology": "XLK",
     "Communication Services": "XLC",
@@ -65,7 +70,7 @@ DEFAULT_SECTOR_ETFS = {
     "Materials": "XLB",
 }
 
-# Default factor/style ETF proxies; can be overridden in config.py.
+# Factor/style ETF proxies.
 DEFAULT_FACTOR_ETFS = {
     "Growth": "VUG",
     "Momentum": "MTUM",
@@ -82,18 +87,18 @@ FACTOR_ETFS = getattr(config, "FACTOR_ETFS", DEFAULT_FACTOR_ETFS)
 # How many calendar days of history the Treasury yields chart covers.
 RATES_CHART_DAYS = getattr(config, "RATES_CHART_DAYS", 90)
 
-# Optional custom security names and news keywords.
-TICKER_NAMES = getattr(config, "TICKER_NAMES", {})
-
-# Name credited in the header line, e.g. "Prepared by Jane Doe". Leave blank
-# in config.py to hide the credit.
+# Header line: "Prepared by ..." credit (blank hides it) and the reading
+# speed used for the "X min read" estimate.
 REPORT_AUTHOR = getattr(config, "REPORT_AUTHOR", "")
 READING_WPM = 230  # average adult reading speed for prose
+
+# Custom display names and news keywords for individual tickers.
+TICKER_NAMES = getattr(config, "TICKER_NAMES", {})
 TICKER_KEYWORDS = getattr(config, "TICKER_KEYWORDS", {})
 
-# Tracked-ticker news settings (overridable in config.py).
-# A day's move is flagged as unusual when it is at least this many times
-# the stock's typical daily move, and at least BIG_MOVE_MIN_PCT.
+# Tracked-ticker news. A day's move is flagged as unusual when it is at
+# least BIG_MOVE_MULTIPLE times the stock's typical daily move, and at
+# least BIG_MOVE_MIN_PCT.
 BIG_MOVE_MULTIPLE = getattr(config, "BIG_MOVE_MULTIPLE", 2.5)
 BIG_MOVE_MIN_PCT = getattr(config, "BIG_MOVE_MIN_PCT", 2.5)
 # How many days the report remembers headlines it has already shown.
@@ -101,30 +106,26 @@ SEEN_HEADLINE_DAYS = getattr(config, "SEEN_HEADLINE_DAYS", 14)
 # Extra news sources to skip, as website domains or publisher names.
 NEWS_BLOCKED_SOURCES = getattr(config, "NEWS_BLOCKED_SOURCES", [])
 
-# Portfolio definitions and weights. The old config names (INDEX_PORTFOLIO,
-# PASSIVE_PORTFOLIO) still work as a fallback.
+# Model portfolios (holdings and weights). PORTFOLIO itself is read
+# straight from config.py.
 PORTFOLIO_WEIGHTS = getattr(config, "PORTFOLIO_WEIGHTS", {})
-GROWTH_PORTFOLIO = getattr(config, "GROWTH_PORTFOLIO",
-                           getattr(config, "INDEX_PORTFOLIO", []))
-GROWTH_PORTFOLIO_WEIGHTS = getattr(config, "GROWTH_PORTFOLIO_WEIGHTS",
-                                   getattr(config, "INDEX_PORTFOLIO_WEIGHTS", {}))
-PASSIVE_PORTFOLIO = getattr(config, "PASSIVE_PORTFOLIO",
-                            getattr(config, "AVANTIS_PORTFOLIO", []))
-PASSIVE_PORTFOLIO_WEIGHTS = getattr(config, "PASSIVE_PORTFOLIO_WEIGHTS",
-                                    getattr(config, "AVANTIS_PORTFOLIO_WEIGHTS", {}))
+GROWTH_PORTFOLIO = getattr(config, "GROWTH_PORTFOLIO", [])
+GROWTH_PORTFOLIO_WEIGHTS = getattr(config, "GROWTH_PORTFOLIO_WEIGHTS", {})
+PASSIVE_PORTFOLIO = getattr(config, "PASSIVE_PORTFOLIO", [])
+PASSIVE_PORTFOLIO_WEIGHTS = getattr(config, "PASSIVE_PORTFOLIO_WEIGHTS", {})
 
 # Tickers shown side by side as a plain comparison, not a portfolio, so it
 # has no weights. Leave empty to hide it.
 CANADIAN_COMPARISON = getattr(config, "CANADIAN_COMPARISON", [])
 
-# Section titles under "Portfolio Movements" (overridable in config.py).
+# Section titles under "Portfolio Movements".
 PORTFOLIO_TITLE = getattr(config, "PORTFOLIO_TITLE", "Factor Strategy (Current)")
 GROWTH_PORTFOLIO_TITLE = getattr(config, "GROWTH_PORTFOLIO_TITLE", "Growth Strategy")
 PASSIVE_PORTFOLIO_TITLE = getattr(config, "PASSIVE_PORTFOLIO_TITLE", "Passive Core")
 CANADIAN_COMPARISON_TITLE = getattr(config, "CANADIAN_COMPARISON_TITLE",
                                     "Canadian Equity: Passive vs. Factor")
 
-# Earnings settings (overridable in config.py).
+# Earnings recap (companies reporting today) and upcoming earnings.
 RECENT_EARNINGS_LIMIT = getattr(config, "RECENT_EARNINGS_LIMIT", 6)
 RECENT_EARNINGS_MIN_CAP = getattr(config, "RECENT_EARNINGS_MIN_CAP", 10e9)
 UPCOMING_EARNINGS_DAYS = getattr(config, "UPCOMING_EARNINGS_DAYS", 2)
@@ -152,13 +153,6 @@ def market_is_open():
 
 def next_day(d):
     return d + timedelta(days=1)
-
-
-def previous_business_day(d):
-    d = d - timedelta(days=1)
-    while d.weekday() >= 5:
-        d -= timedelta(days=1)
-    return d
 
 
 def parse_published(value):
@@ -706,6 +700,14 @@ PREFERRED_DOMAINS = {
     "businesswire.com", "prnewswire.com", "globenewswire.com",
     "spglobal.com", "essilorluxottica.com",
 }
+# Yahoo-hosted stories carry the original outlet as the publisher, so
+# preferred outlets are also recognized by name.
+PREFERRED_PUBLISHERS = {
+    "reuters", "bloomberg", "financial times", "the wall street journal",
+    "wall street journal", "cnbc", "barron's", "marketwatch",
+    "associated press", "ap", "afp", "les echos", "le figaro",
+    "business wire", "pr newswire", "globenewswire", "dow jones",
+}
 
 # Headlines that are filler rather than news.
 _FILLER_TITLE = re.compile(
@@ -812,16 +814,7 @@ def gather_company_headlines(ticker, limit=8):
     return fresh[:limit]
 
 
-PREFERRED_PUBLISHERS = {
-    "reuters", "bloomberg", "financial times", "the wall street journal",
-    "wall street journal", "cnbc", "barron's", "marketwatch",
-    "associated press", "ap", "afp", "les echos", "le figaro",
-    "business wire", "pr newswire", "globenewswire", "dow jones",
-}
-
-
 def is_preferred_source(h):
-    # Yahoo-hosted stories carry the original outlet as the publisher.
     publisher = str(h.get("publisher", "")).strip().lower()
     return (publisher in PREFERRED_PUBLISHERS
             or _from_domain(h.get("url", ""), PREFERRED_DOMAINS))
@@ -1107,8 +1100,7 @@ def looks_like_opinion(headline):
 
 
 # ---------------------------------------------------------------------------
-# News focus: who the review is for and which sources to trust.
-# Everything here can be overridden in config.py.
+# News focus: who the review is for and which sources to trust
 # ---------------------------------------------------------------------------
 
 DEFAULT_READER_PROFILE = (
@@ -1149,10 +1141,9 @@ DEFAULT_NEWS_EXCLUDE_DOMAINS = [
     "vietnamnews.vn", "dawn.com", "tribune.com.pk",
 ]
 
-# Extra outlets searched for tech and AI news, on top of the ones above
-# (big tech stories often break at tech outlets before the business press).
-# Empty by default, so tech stories come only from the business press
-# above. Add outlets (e.g. "techcrunch.com") in config.py to widen it.
+# Extra outlets searched for tech and AI news, on top of the ones above.
+# Empty by default, so tech stories come only from the business press;
+# add outlets (e.g. "techcrunch.com") in config.py to widen it.
 DEFAULT_TECH_NEWS_DOMAINS = []
 
 READER_PROFILE = getattr(config, "READER_PROFILE", DEFAULT_READER_PROFILE)
@@ -1161,6 +1152,7 @@ TECH_NEWS_DOMAINS = getattr(config, "TECH_NEWS_DOMAINS",
 NEWS_DOMAINS = getattr(config, "NEWS_DOMAINS", DEFAULT_NEWS_DOMAINS)
 NEWS_EXCLUDE_DOMAINS = getattr(config, "NEWS_EXCLUDE_DOMAINS",
                                DEFAULT_NEWS_EXCLUDE_DOMAINS)
+
 
 def _domain(url):
     host = (urlparse(str(url or "")).hostname or "").lower()
@@ -1360,8 +1352,7 @@ def calculate_weighted_portfolio_return(rows, field, weights=None):
 def get_treasury_curve():
     """
     Daily par yield curve straight from the U.S. Treasury, which publishes
-    the same afternoon. (FRED's copy lags a day, which is why the old
-    report showed yesterday's yields.)
+    the same afternoon. FRED's copy lags a day, so it's only the fallback.
     """
     today = market_today()
     earliest_needed = today - timedelta(days=RATES_CHART_DAYS)
@@ -1434,7 +1425,7 @@ def gather_rates(curve=None):
     if curve is None:
         curve = get_treasury_curve()
     if len(curve) >= 2:
-        (prev_date, prev_row), (last_date, last_row) = curve[-2], curve[-1]
+        (_, prev_row), (last_date, last_row) = curve[-2], curve[-1]
         for label, column, _ in tenors:
             latest = _to_float(last_row.get(column))
             previous = _to_float(prev_row.get(column))
@@ -1460,7 +1451,7 @@ def gather_rates(curve=None):
                 "as_of": latest["date"],
             })
 
-    # 2s10s curve slope
+    # 2s10s curve slope.
     by_label = {r["label"]: r for r in rates}
     two, ten = by_label.get("2Y Treasury"), by_label.get("10Y Treasury")
     if two and ten:
@@ -1562,7 +1553,7 @@ def build_rates_chart(history):
         bottom.xaxis.set_major_locator(
             mdates.AutoDateLocator(minticks=4, maxticks=8)
         )
-        # leave room on the right for the end-of-line labels
+        # Leave room on the right for the end-of-line labels.
         top.set_xlim(dates[0], dates[-1] + (dates[-1] - dates[0]) * 0.16)
 
         fig.text(0.01, 0.005, "Source: U.S. Treasury daily par yield curve",
@@ -1741,17 +1732,11 @@ def gather_recent_earnings():
     after-hours move, in the previous day's email.
     """
     today = market_today()
-
-    candidates = []
-    calendar_ok = False
-
-    today_rows = fetch_earnings_calendar(today)
-    if today_rows is not None:
-        calendar_ok = True
-        candidates += today_rows
+    rows = fetch_earnings_calendar(today)
+    calendar_ok = rows is not None
 
     candidates = [
-        c for c in candidates if c["market_cap"] >= RECENT_EARNINGS_MIN_CAP
+        c for c in rows or [] if c["market_cap"] >= RECENT_EARNINGS_MIN_CAP
     ]
     candidates.sort(key=lambda c: c["market_cap"], reverse=True)
     candidates = list({c["ticker"]: c for c in candidates}.values())
@@ -1772,11 +1757,8 @@ def gather_recent_earnings():
         c["after_hours_price"] = ah["price"] if ah else None
         c["after_hours_time"] = ah["as_of"] if ah else None
 
-        reported_after_today_close = (
-            c["date"] == today and c["timing"] == "After close"
-        )
-        c["reported_after_today_close"] = reported_after_today_close
-        if reported_after_today_close:
+        c["reported_after_today_close"] = c["timing"] == "After close"
+        if c["reported_after_today_close"]:
             # The session move happened before the numbers came out, so
             # the after-hours move is the real earnings reaction.
             c["reaction"] = c["after_hours"]
@@ -1881,8 +1863,9 @@ def next_business_days(start, count):
 
 def gather_upcoming_earnings():
     """
-    Largest reports over the next two business days, plus any tracked
-    holdings in that window, each with preview coverage for the AI blurb.
+    Largest reports over the next UPCOMING_EARNINGS_DAYS business days,
+    plus any tracked holdings in that window, each with preview coverage
+    for the AI blurb.
     """
     today = market_today()
     window = next_business_days(today, UPCOMING_EARNINGS_DAYS)
@@ -2487,9 +2470,8 @@ def _call_model(entry, settings, api_key, prompt, max_tokens, temperature,
 #
 # The model doesn't always follow the requested shape exactly (a bullet
 # list comes back as one string, "title" becomes "headline", everything
-# gets wrapped in an extra {"report": {...}} layer, and so on). Strict
-# parsing silently threw those sections away; these helpers accept the
-# common variations instead.
+# gets wrapped in an extra {"report": {...}} layer, and so on). These
+# helpers accept the common variations so a section isn't lost over it.
 # ---------------------------------------------------------------------------
 
 def _nk(key):
@@ -2566,10 +2548,6 @@ def _as_int_list(value):
             out += _as_int_list(v)
         return out
     return []
-
-
-def _clean_cites(value):
-    return _as_int_list(value)
 
 
 def _fmt_headline_lines(headlines, snippet_chars=280):
@@ -2746,13 +2724,13 @@ RULES
             "profile": _text(_pick(item, "profile", "description",
                                    "business")),
             "blurb": blurb,
-            "cites": _clean_cites(_pick(item, "cites", "sources")),
+            "cites": _as_int_list(_pick(item, "cites", "sources")),
         })
     return out
 
 
 # ---------------------------------------------------------------------------
-# AI: upcoming earnings previews (next two business days)
+# AI: upcoming earnings previews
 # ---------------------------------------------------------------------------
 
 def build_earnings_previews(upcoming):
@@ -2819,7 +2797,7 @@ RULES
             out[ticker] = {
                 "watch": (watch or "").strip().rstrip("."),
                 "blurb": blurb or "",
-                "cites": _clean_cites(_pick(item, "cites", "sources")),
+                "cites": _as_int_list(_pick(item, "cites", "sources")),
             }
     return out
 
@@ -2929,7 +2907,7 @@ RULES
         for b in raw_bullets[:4]:
             if isinstance(b, dict):
                 text = _text(_pick(b, "text", "summary", "bullet"))
-                cites = _clean_cites(_pick(b, "cites", "sources"))
+                cites = _as_int_list(_pick(b, "cites", "sources"))
             else:
                 text, cites = _text(b), []
             if text:
@@ -3405,8 +3383,8 @@ def build_market_story_summaries(market_news):
         lead_full = bool(full) and full[0][0] is item
 
         if not full and is_opinion:
-            # Opinion pieces are only offered when readable, so this
-            # shouldn't happen; never fall back to an excerpt for one.
+            # Safety net: opinion pieces are only offered when readable,
+            # and one is never summarized from an excerpt.
             print(f"  [{idx}] opinion piece couldn't be read; leaving it "
                   f"out.")
             continue
@@ -3722,12 +3700,6 @@ def build_labeled_table(rows, first_header="Category", second_header="Ticker"):
         )
     html.append("</tbody></table>")
     return "".join(html) + stale_footnote(rows)
-
-
-def build_factor_tables(factors):
-    return build_labeled_table(
-        sorted(factors, key=lambda x: x["daily"], reverse=True)
-    )
 
 
 def build_macro_table(macro):
@@ -4228,8 +4200,8 @@ li { font-family: "Times New Roman", Times, serif; margin-bottom: 5px; }
 
 def compose_email(indices, sectors, factors, tickers, portfolio,
                   growth_portfolio, passive_portfolio, canadian_comparison,
-                  macro, market_news, lookahead, recent_earnings, earnings_notes, previews, ai):
-
+                  macro, market_news, lookahead, recent_earnings,
+                  earnings_notes, previews, ai):
     now = datetime.now(MARKET_TZ).strftime("%A, %B %d, %Y")
     impl = ai.get("investment_implications", {})
 
@@ -4283,7 +4255,7 @@ def compose_email(indices, sectors, factors, tickers, portfolio,
 {build_labeled_table(sorted(sectors, key=lambda x: x["daily"], reverse=True))}
 
 <h2>Factor / Style Performance</h2>
-{build_factor_tables(factors)}
+{build_labeled_table(sorted(factors, key=lambda x: x["daily"], reverse=True))}
 
 <h2>Tracked Tickers</h2>
 {build_quote_table(tickers, include_price=True)}
@@ -4359,7 +4331,7 @@ def build_header_line(date_text, html):
 # Email sending
 # ---------------------------------------------------------------------------
 
-def send_email(subject, html_body, plain_text_body=None, images=None):
+def send_email(subject, html_body, images=None):
     """images: optional {content_id: png_bytes}, shown via <img src="cid:...">."""
     images = {k: v for k, v in (images or {}).items() if v}
     body = MIMEMultipart("alternative")
@@ -4368,9 +4340,7 @@ def send_email(subject, html_body, plain_text_body=None, images=None):
     msg["From"] = config.EMAIL_SENDER
     msg["To"] = ", ".join(config.EMAIL_RECIPIENT)
 
-    if not plain_text_body:
-        plain_text_body = "Please view this email in an HTML-capable email client."
-
+    plain_text_body = "Please view this email in an HTML-capable email client."
     body.attach(MIMEText(plain_text_body, "plain", "utf-8"))
     body.attach(MIMEText(html_body, "html", "utf-8"))
     if images:
