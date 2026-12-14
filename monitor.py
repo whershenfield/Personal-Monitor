@@ -1991,23 +1991,31 @@ def gather_lookahead():
 # ---------------------------------------------------------------------------
 # AI models
 #
-# The report's commentary is written by the first model in AI_MODELS that
-# answers. If a model is rate-limited, down, or removed, the request falls
-# through to the next one, so a single provider's bad night never stops
-# the email. AI_MODELS can be set in config.py; this is the default.
+# Each run, the commentary is written by the best free model on OpenRouter,
+# chosen fresh from the benchmark scores OpenRouter publishes alongside its
+# model list (Artificial Analysis indices). The next few best free models
+# are lined up behind it, and the fallback (gpt-oss on Groq) comes last, so
+# a single provider's bad night never stops the email. If the ranking can't
+# be fetched, the report goes straight to the fallback.
+#
+# Settings in config.py (all optional):
+#   AI_AUTO_PICK         True to rank free OpenRouter models (default True)
+#   AI_AUTO_PICK_COUNT   how many top-ranked free models to try (default 3)
+#   AI_RANK_BY           which score to rank on (default "intelligence_index";
+#                        "finance_and_accounting_index" also works)
+#   AI_FALLBACK_MODELS   models tried after the ranked ones
+#   AI_MODELS            a fixed list, used instead when AI_AUTO_PICK is False
 # ---------------------------------------------------------------------------
 
-DEFAULT_AI_MODELS = [
-    {"provider": "openrouter",
-     "model": "deepseek/deepseek-v4.1-flash-1017:free",
-     "name": "DeepSeek"},
-    {"provider": "openrouter",
-     "model": "z-ai/glm-5.3-flash:free",
-     "name": "GLM"},
+DEFAULT_FALLBACK_MODELS = [
     {"provider": "groq",
      "model": "openai/gpt-oss-120b",
      "name": "gpt-oss"},
 ]
+
+OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+# Skip free models too small to hold the longest prompts plus the answer.
+MIN_CONTEXT_TOKENS = 64000
 
 AI_PROVIDERS = {
     "openrouter": {
@@ -2062,9 +2070,122 @@ AI_REPORT_PARTS = [
 AI_UNWRITTEN_LABELS = {"story picks"}
 
 
+def _is_free(model):
+    """True if OpenRouter charges nothing for this model."""
+    if model.get("id", "").endswith(":free"):
+        return True
+    pricing = model.get("pricing") or {}
+    try:
+        return (float(pricing.get("prompt", 1)) == 0
+                and float(pricing.get("completion", 1)) == 0)
+    except (TypeError, ValueError):
+        return False
+
+
+def _benchmark_score(model, metric):
+    """The model's Artificial Analysis score on `metric`, or None."""
+    scores = ((model.get("benchmarks") or {}).get("artificial_analysis")
+              or {})
+    value = scores.get(metric)
+    return value if isinstance(value, (int, float)) else None
+
+
+def _display_name(model):
+    """'DeepSeek: DeepSeek V4.1 Flash (free)' -> 'DeepSeek V4.1 Flash'."""
+    name = model.get("name") or model["id"]
+    name = re.sub(r"\s*\(free\)\s*$", "", name, flags=re.I)
+    return name.split(": ", 1)[-1].strip() or model["id"]
+
+
+def rank_free_openrouter_models(metric="intelligence_index", limit=3):
+    """Free OpenRouter models that write text, best score on `metric`
+    first, as AI_MODELS entries. Free versions often carry no score of
+    their own, so the paid version of the same model lends its score.
+    Models with no score at all are left out rather than guessed at.
+    Returns [] if the list can't be fetched."""
+    headers = {}
+    if config.OPENROUTER_API_KEY:
+        headers["Authorization"] = f"Bearer {config.OPENROUTER_API_KEY}"
+    try:
+        response = requests.get(OPENROUTER_MODELS_URL, headers=headers,
+                                timeout=30)
+        response.raise_for_status()
+        models = response.json().get("data") or []
+    except Exception as e:
+        print(f"Couldn't fetch OpenRouter's model list ({type(e).__name__}: "
+              f"{e}); using the fallback model(s).")
+        return []
+
+    by_id = {m.get("id"): m for m in models if m.get("id")}
+    by_slug = {m.get("canonical_slug"): m for m in models
+               if m.get("canonical_slug")}
+    today = datetime.now(timezone.utc).date().isoformat()
+
+    ranked = []
+    for m in models:
+        model_id = m.get("id", "")
+        if not _is_free(m):
+            continue
+        # Aliases ("~vendor/latest") and OpenRouter's own routers would
+        # duplicate or hide a real model.
+        if model_id.startswith(("~", "openrouter/")) or m.get("alias_target"):
+            continue
+        arch = m.get("architecture") or {}
+        if "text" not in (arch.get("input_modalities") or ["text"]):
+            continue
+        if "text" not in (arch.get("output_modalities") or ["text"]):
+            continue
+        if (m.get("context_length") or 0) < MIN_CONTEXT_TOKENS:
+            continue
+        expires = m.get("expiration_date")
+        if expires and str(expires)[:10] <= today:
+            continue
+
+        score = _benchmark_score(m, metric)
+        if score is None:
+            paid = (by_id.get(model_id.rsplit(":free", 1)[0])
+                    or by_slug.get(m.get("canonical_slug")))
+            if paid:
+                score = _benchmark_score(paid, metric)
+        if score is None:
+            continue
+        ranked.append((score, m.get("created") or 0, m))
+
+    ranked.sort(key=lambda r: (r[0], r[1]), reverse=True)
+
+    print(f"Free OpenRouter models ranked by {metric}:")
+    for score, _, m in ranked[:10]:
+        print(f"  {score:>5}  {m['id']}")
+    if not ranked:
+        print("  (none with a published score)")
+
+    return [{"provider": "openrouter", "model": m["id"],
+             "name": _display_name(m), "score": score}
+            for score, _, m in ranked[:limit]]
+
+
+_model_order = None
+
+
 def _ai_models():
-    models = getattr(config, "AI_MODELS", None) or DEFAULT_AI_MODELS
-    return [m for m in models if m.get("provider") in AI_PROVIDERS]
+    """The models to try, in order. Worked out once per run."""
+    global _model_order
+    if _model_order is None:
+        fallback = (getattr(config, "AI_FALLBACK_MODELS", None)
+                    or DEFAULT_FALLBACK_MODELS)
+        if getattr(config, "AI_AUTO_PICK", True):
+            picked = rank_free_openrouter_models(
+                metric=getattr(config, "AI_RANK_BY", "intelligence_index"),
+                limit=getattr(config, "AI_AUTO_PICK_COUNT", 3),
+            )
+            models = picked + [f for f in fallback
+                               if f["model"] not in {p["model"] for p in picked}]
+        else:
+            models = getattr(config, "AI_MODELS", None) or fallback
+        _model_order = [m for m in models if m.get("provider") in AI_PROVIDERS]
+        print("AI model order for this run: "
+              + " -> ".join(m.get("name", m["model"]) for m in _model_order))
+    return _model_order
 
 
 def ai_credit():
