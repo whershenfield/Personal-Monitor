@@ -1,7 +1,3 @@
-# Settings for the Daily Market Review. Optional settings not listed here
-# are described in the README.
-
-# ---------------------------------------------------------------------------
 # Keys and email. Leave these blank: GitHub Actions fills them in from the
 # repository's secrets. Never put real keys or passwords in this file.
 # ---------------------------------------------------------------------------
